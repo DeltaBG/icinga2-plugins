@@ -4,6 +4,60 @@
 import sys
 sys.dont_write_bytecode = True
 
+import os
+
+
+def age_reexec():
+    '''
+    --age-identity: decrypt --age-file in memory, then exec self without the key
+    (keeps it out of ps); plaintext passes to openstacksdk via an inherited pipe.
+    '''
+    argv, rest, key, age_file = sys.argv[1:], [], None, '/etc/openstack/secure.yaml.age'
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ('--age-identity', '--age-file') and i + 1 < len(argv):
+            val, i = argv[i + 1], i + 2
+        elif a.startswith(('--age-identity=', '--age-file=')):
+            val, i = a.split('=', 1)[1], i + 1
+        else:
+            rest.append(a)
+            i += 1
+            continue
+        if a.startswith('--age-identity'):
+            key = val
+        else:
+            age_file = val
+            rest += ['--age-file', val]
+    if not key:
+        return
+    import subprocess
+    key_r, key_w = os.pipe()
+    os.write(key_w, (key.strip() + '\n').encode())
+    os.close(key_w)
+    try:
+        res = subprocess.run(['age', '--decrypt', '--identity', f'/dev/fd/{key_r}', age_file],
+                             pass_fds=(key_r,), capture_output=True, timeout=30)
+        reason = (res.stderr.decode(errors='replace').strip().splitlines() or ['empty output'])[0]
+        ok = res.returncode == 0 and res.stdout
+    except (OSError, subprocess.TimeoutExpired) as err:
+        ok, reason = False, str(err)
+    finally:
+        os.close(key_r)
+    if not ok:
+        print(f"UNKNOWN - cannot decrypt OpenStack secrets '{age_file}': {reason}")
+        sys.exit(3)
+    sec_r, sec_w = os.pipe()
+    os.write(sec_w, res.stdout)
+    os.close(sec_w)
+    os.set_inheritable(sec_r, True)
+    os.environ['OS_CLIENT_SECURE_FILE'] = f'/dev/fd/{sec_r}'
+    os.execv(sys.executable, [sys.executable, '-B', os.path.abspath(sys.argv[0])] + rest)
+
+
+if __name__ == '__main__':
+    age_reexec()
+
 import argparse
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -341,6 +395,15 @@ parser.add_argument('--debug', action='store_true', dest='debug', required=False
 parser.add_argument('--cloud', action='store', dest='openstack_cloud', required=False, type=str,
                     default=None,
                     help='clouds.yaml cloud name (default: OS_CLOUD / OS_* environment)')
+
+parser.add_argument('--age-identity', action='store', dest='age_identity', required=False, type=str,
+                    default=None,
+                    help='age secret key (AGE-SECRET-KEY-1...) to decrypt --age-file; dropped from '
+                         'argv via re-exec; unset = plain clouds.yaml')
+
+parser.add_argument('--age-file', action='store', dest='age_file', required=False, type=str,
+                    default='/etc/openstack/secure.yaml.age',
+                    help='age-encrypted clouds.yaml / secure.yaml (default: %(default)s)')
 
 parser.add_argument('--show-all', action='store_true', dest='show_all', required=False,
                     default=False,
