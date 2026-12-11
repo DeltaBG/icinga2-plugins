@@ -50,17 +50,35 @@ for r in /tmp/lshttpd/.rtreport*; do
     | sort -rn | head -$TOP | awk '{print $1 " req/s, " $2 " in progress: " $3}'
 done
 
-echo "== php: busy processes of the limit, and how long they have run"
-{ grep -Hs -e '^\[' -e '^[[:space:]]*pm.max_children' /opt/cpanel/ea-php*/root/etc/php-fpm.d/*.conf \
-    /etc/php/*/fpm/pool.d/*.conf /etc/php-fpm.d/*.conf /etc/opt/remi/php*/php-fpm.d/*.conf | sed 's/^/C /'
-  ps -eo etimes=,args= 2>/dev/null | sed 's/^ */P /'; } | awk '
-  $1 == "C" { f = $2; sub(/:.*/, "", f); l = substr($0, length(f) + 4)
-              if (l ~ /^\[/) { pool[f] = l; gsub(/[][ \t]/, "", pool[f]) } else { v = l; sub(/.*=/, "", v); lim[pool[f]] = v + 0 }
+echo "== php: processes of each pool of the limit, how long they have run, and its pm mode"
+# a pool is its name and its PHP (www is in every version); with pm ondemand a process lives only while it
+# works, so old ones are stuck in a request; with dynamic or static they live on and their age says nothing
+{ grep -Hs -e '^\[' -e '^[[:space:]]*pm[[:space:]]*=' -e '^[[:space:]]*pm.max_children' -e '^[[:space:]]*pm.process_idle' \
+    /opt/cpanel/ea-php*/root/etc/php-fpm.d/*.conf /etc/php/*/fpm/pool.d/*.conf /etc/php-fpm.d/*.conf \
+    /etc/opt/remi/php*/php-fpm.d/*.conf | sed 's/^/C /'
+  ps -eo pid=,ppid=,etimes=,args= 2>/dev/null | sed 's/^ */P /'; } | awk '
+  # the service to restart, from where the pool or its master is set up
+  function service(f) {
+    if (match(f, /ea-php[0-9]+/)) return substr(f, RSTART, RLENGTH) "-php-fpm"
+    if (match(f, /\/etc\/php\/[0-9.]+\//)) return "php" substr(f, RSTART + 9, RLENGTH - 10) "-fpm"
+    if (match(f, /remi\/php[0-9]+/)) return substr(f, RSTART + 5, RLENGTH - 5) "-php-fpm"
+    return "php-fpm" }
+  $1 == "C" { f = $2; sub(/:.*/, "", f); l = substr($0, length(f) + 4); v = l; sub(/.*=[ \t]*/, "", v)
+              if (l ~ /^\[/) { gsub(/[][ \t]/, "", l); key[f] = l " (" service(f) ")" }
+              else if (l ~ /max_children/) lim[key[f]] = v + 0
+              else if (l ~ /idle/) idle[key[f]] = v
+              else mode[key[f]] = v
               next }
-  $3 == "php-fpm:" && $4 == "pool" { p = $5; n[p]++; t = $2 + 0
-              if (!(p in old) || t > old[p]) old[p] = t; if (!(p in new) || t < new[p]) new[p] = t }
-  END { for (p in n) printf "%d %d of %s fpm %s, running %d to %d s%s\n", n[p], n[p], (p in lim ? lim[p] : "?"), p,
-                            new[p], old[p], (p in lim && n[p] >= lim[p] ? " (full)" : "") }' | sort -rn | head -$TOP | cut -d" " -f2-
+  $5 == "php-fpm:" && $6 == "master" { master[$2] = service($0); next }
+  $5 == "php-fpm:" && $6 == "pool" { c++; name[c] = $7; parent[c] = $3; age[c] = $4 + 0 }
+  END { # a master may come after its pool in ps (pid numbers wrap), so they meet only here
+        for (i = 1; i <= c; i++) { k = name[i] " (" master[parent[i]] ")"; n[k]++; t = age[i]
+          if (!(k in old) || t > old[k]) old[k] = t; if (!(k in new) || t < new[k]) new[k] = t }
+        for (k in n) printf "%d %d of %s fpm %s, running %d to %d s, pm %s%s\n", n[k], n[k],
+                            (k in lim ? lim[k] : "?"), k, new[k], old[k],
+                            (k in mode ? mode[k] : "?") (mode[k] == "ondemand" ? ", idle timeout " (k in idle ? idle[k] : "10s") : ""),
+                            (k in lim && n[k] >= lim[k] && mode[k] != "static" ? " (full)" : "") }' \
+  | sort -rn | head -$TOP | cut -d" " -f2-
 ps -eo user:32=,comm= 2>/dev/null | awk '$2 == "lsphp" {n[$1]++} END {for (u in n) print n[u], "lsphp", u}' | sort -rn | head -$TOP
 # "server reached pm.max_children setting (20)": the pool and its limit, the last few times
 tail -qn 300 /opt/cpanel/ea-php*/root/usr/var/log/php-fpm/error.log /var/log/php*-fpm.log /var/log/php-fpm/error.log \

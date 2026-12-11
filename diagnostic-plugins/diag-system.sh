@@ -10,7 +10,12 @@ echo "== uptime";   uptime; who -b
 echo "== cpu";      nproc
 echo "== memory";   free -m
 echo "== disk";     df -hP -x tmpfs -x devtmpfs; df -iP -x tmpfs -x devtmpfs | awk '$5+0 > 80'
-echo "== top cpu";  ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -6
+# %CPU of ps is the average since the process started: top's second sample is the last second
+echo "== top cpu, the last second"
+COLUMNS=200 top -b -n 2 -d 1 2>/dev/null | awk '/^top -/ {n++} n == 2 && $1 == "PID" {h = 1; print $1, $9, $10, $12; next}
+  h && k++ < 5 {print $1, $9, $10, $12}'
 echo "== top mem";  ps -eo pid,comm,%cpu,%mem --sort=-%mem | head -6
-echo "== failed";   systemctl --failed --no-legend --plain | head -10
+echo "== failed, and since when"
+systemctl --failed --no-legend --plain | head -10 | while read -r unit _; do
+  echo "$unit since $(systemctl show -p InactiveEnterTimestamp "$unit" | cut -d= -f2)"; done
 exit 0
