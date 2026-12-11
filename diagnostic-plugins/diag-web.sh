@@ -39,7 +39,11 @@ echo "== requests from this server to its own 80/443"
   { ip = $5; port = ip; sub(/:[0-9]+$/, "", ip); sub(/.*:/, ":", port); gsub(/[][]/, "", ip); sub(/^::ffff:/, "", ip)
     if (!index(me, " " ip " ")) next
     pid = "?"; if (match($0, /pid=[0-9]+/)) pid = substr($0, RSTART + 4, RLENGTH - 4)
-    n[(pid in cmd ? cmd[pid] : "pid " pid) " -> " port]++; all++ }
+    c = pid in cmd ? cmd[pid] : "pid " pid
+    # a proxy in front of the web server (Imunify360 WebShield, nginx, varnish, haproxy) passes on visitor
+    # requests: its connections here are normal, not a site calling itself
+    if (c ~ /im360|webshield|nginx|varnish|haproxy/) c = c " (proxy in front of the web server)"
+    n[c " -> " port]++; all++ }
   END { if (!all) print "none"; for (k in n) print n[k], k | "sort -rn | head -" top }'
 
 for r in /tmp/lshttpd/.rtreport*; do
