@@ -83,7 +83,12 @@ echo "== php: processes of each pool of the limit, how long they have run, and i
                             (k in mode ? mode[k] : "?") (mode[k] == "ondemand" ? ", idle timeout " (k in idle ? idle[k] : "10s") : ""),
                             (k in lim && n[k] >= lim[k] && mode[k] != "static" ? " (full)" : "") }' \
   | sort -rn | head -$TOP | cut -d" " -f2-
-ps -eo user:32=,comm= 2>/dev/null | awk '$2 == "lsphp" {n[$1]++} END {for (u in n) print n[u], "lsphp", u}' | sort -rn | head -$TOP
+# LiteSpeed (lsphp) and Apache mod_fcgid/suexec (php74-cgi, php-cgi): no pools, processes of a user, that is of a
+# site, which live on between requests, so their age says little; how many each user has says which site is busy
+ps -eo user:32=,etimes=,comm= 2>/dev/null | awk '$3 == "lsphp" || $3 ~ /^php[0-9.]*-cgi$/ { k = $1 " " $3; n[k]++
+    if (!(k in lo) || $2 < lo[k]) lo[k] = $2; if ($2 > hi[k]) hi[k] = $2 }
+  END { for (k in n) { split(k, p, " "); print n[k], p[2], p[1] ", running", lo[k], "to", hi[k], "s" } }' |
+  sort -rn | head -$TOP
 # "server reached pm.max_children setting (20)": the pool and its limit, the last few times
 tail -qn 300 /opt/cpanel/ea-php*/root/usr/var/log/php-fpm/error.log /var/log/php*-fpm.log /var/log/php-fpm/error.log \
   /var/opt/remi/php*/log/php-fpm/error.log 2>/dev/null | grep 'max_children' | tail -3 | cut -c1-160
