@@ -798,17 +798,24 @@ for (my $i = 0; $i < $num_int; $i++) {
                         # check if the counter is back to 0 after 2^32 / 2^64.
                         # First set the modulus depending on highperf counters or not
                         my $overfl_mod = defined($o_highperf) ? 18446744073709551616 : 4294967296;
+                        my $secs = $timenow - $file_values[$j][0];
 
-                        # Check counter (s)
-                        my $overfl = ($$result{ $oid_perf_inoct[$i] } >= $file_values[$j][1]) ? 0 : $overfl_mod;
-                        $checkperf_out_raw[0] = (($overfl + $$result{ $oid_perf_inoct[$i] } - $file_values[$j][1])
-                            / ($timenow - $file_values[$j][0]));
-                        $checkperf_out[0] = $checkperf_out_raw[0] / $speed_metric;
-
-                        $overfl = ($$result{ $oid_perf_outoct[$i] } >= $file_values[$j][2]) ? 0 : $overfl_mod;
-                        $checkperf_out_raw[1] = (($overfl + $$result{ $oid_perf_outoct[$i] } - $file_values[$j][2])
-                            / ($timenow - $file_values[$j][0]));
-                        $checkperf_out[1] = $checkperf_out_raw[1] / $speed_metric;
+                        # Delta (2026-12): a lower counter is a wrap only if the rate it gives fits the interface.
+                        # Otherwise the counter was reset (snmpd or the machine restarted) and counts from 0: what
+                        # it holds now came in since then. A 64-bit counter takes centuries to wrap, so with -g a
+                        # lower counter is always a reset. Upstream adds the modulus every time, which gave
+                        # 351366553490 Mbps on a 25 Gbps interface.
+                        for my $k (0, 1) {
+                            my $new   = $$result{ $k ? $oid_perf_outoct[$i] : $oid_perf_inoct[$i] };
+                            my $old   = $file_values[$j][ $k + 1 ];
+                            my $delta = ($new >= $old) ? $new - $old : $overfl_mod + $new - $old;
+                            if ($new < $old && (defined($o_highperf) || ($speed_real && $delta * 8 / $secs > $speed_real))) {
+                                verb("Counter $k reset: $old -> $new");
+                                $delta = $new;
+                            }
+                            $checkperf_out_raw[$k] = $delta / $secs;
+                            $checkperf_out[$k]     = $checkperf_out_raw[$k] / $speed_metric;
+                        }
 
                         if (defined($o_ext_checkperf)) {
                             $checkperf_out[2]
