@@ -15,6 +15,17 @@ echo "== top cpu, the last second"
 COLUMNS=200 top -b -n 2 -d 1 2>/dev/null | awk '/^top -/ {n++} n == 2 && $1 == "PID" {h = 1; print $1, $9, $10, $12; next}
   h && k++ < 5 {print $1, $9, $10, $12}'
 echo "== top mem";  ps -eo pid,comm,%cpu,%mem --sort=-%mem | head -6
+# the kernel killed a process for lack of memory (the whole host or a cgroup/LVE): how many of each, then the last
+echo "== oom kills, the last 24 hours (dmesg: since boot)"
+{ journalctl -k --since -24h -o short-iso --no-pager -q 2>/dev/null || dmesg -T 2>/dev/null; } | awk '
+  /Killed process/ { t = /^\[/ ? substr($0, 2, index($0, "]") - 2) : $1
+    match($0, /Killed process [0-9]+ \([^)]*\)/); p = substr($0, RSTART + 15, RLENGTH - 15)
+    name = p; sub(/^[0-9]+ \(/, "", name); sub(/\)$/, "", name); n[name]++; total++
+    rss = match($0, /anon-rss:[0-9]+kB/) ? ", " int(substr($0, RSTART + 9) / 1024) " MB" : ""
+    last[total] = t " " p rss }
+  END { if (!total) { print "none"; exit }
+    for (k in n) s = s (s ? ", " : "") k " x" n[k]; print total " kills: " s
+    for (i = total > 3 ? total - 2 : 1; i <= total; i++) print last[i] }'
 echo "== failed, and since when"  # not .scope: those are ended login sessions
 systemctl --failed --no-legend --plain | grep -v '\.scope ' | head -10 | while read -r unit _; do
   echo "$unit since $(systemctl show -p InactiveEnterTimestamp "$unit" | cut -d= -f2)"; done
