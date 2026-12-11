@@ -1,4 +1,5 @@
 #!/usr/bin/perl -w
+# nagios: -epn
 ############################## check_snmp_int ##############
 my $VERSION = "2.1.0";
 
@@ -35,7 +36,7 @@ my $descr_table        = '1.3.6.1.2.1.2.2.1.2';
 my $name_table         = '1.3.6.1.2.1.31.1.1.1.1';
 my $alias_table        = '.1.3.6.1.2.1.31.1.1.1.18';
 my $oper_table         = '1.3.6.1.2.1.2.2.1.8.';
-my $admin_table        = '1.3.6.1.2.1.2.2.1.7.';
+my $admin_table        = '1.3.6.1.2.1.2.2.1.7';
 my $speed_table        = '1.3.6.1.2.1.2.2.1.5.';
 my $speed_table_64     = '1.3.6.1.2.1.31.1.1.1.15.';
 my $in_octet_table     = '1.3.6.1.2.1.2.2.1.10.';
@@ -60,20 +61,22 @@ my %status = (
 # Globals
 
 # Standard options
-my $o_host    = undef;    # hostname
-my $o_port    = 161;      # port
-my $o_descr   = undef;    # description filter
-my $o_help    = undef;    # wan't some help ?
-my $o_admin   = undef;    # admin status instead of oper
-my $o_inverse = undef;    # Critical when up
-my $o_dormant = undef;    # Dormant state is OK
-my $o_down    = undef;    # Down state is OK
-my $o_verb    = undef;    # verbose mode
-my $o_version = undef;    # print version
-my $o_noreg   = undef;    # Do not use Regexp for name
-my $o_short   = undef;    # set maximum of n chars to be displayed
-my $o_label   = undef;    # add label before speed (in, out, etc...).
-my $o_weather = undef;    # output "weathermap" data for NagVis
+my $o_host              = undef;    # hostname
+my $o_port              = 161;      # port
+my $o_descr             = undef;    # description filter
+my $o_help              = undef;    # wan't some help ?
+my $o_admin             = undef;    # admin status instead of oper
+my $o_inverse           = undef;    # Critical when up
+my $o_dormant           = undef;    # Dormant state is OK
+my $o_down              = undef;    # Down state is OK
+my $o_ignore_admindown  = undef;    # Ignore interfaces in admin down state
+my $o_ignore_emptyalias = undef;    # ignore interfaces with empty alias (interface description string)
+my $o_verb              = undef;    # verbose mode
+my $o_version           = undef;    # print version
+my $o_noreg             = undef;    # Do not use Regexp for name
+my $o_short             = undef;    # set maximum of n chars to be displayed
+my $o_label             = undef;    # add label before speed (in, out, etc...).
+my $o_weather           = undef;    # output "weathermap" data for NagVis
 
 # Performance data options
 my $o_perf  = undef;      # Output performance data
@@ -224,6 +227,10 @@ sub help {
    Dormant state is an OK state
 --down
    Down state is an OK state
+--ign-admindown
+   Ignore interfaces in Admin down state
+--ign-emptyalias
+   Ignore interfaces having empty alias (port description)
 -o, --octetlength=INTEGER
   max-size of the SNMP message, usefull in case of Too Long responses.
   Be carefull with network filters. Range 484 - 65535, default are
@@ -358,7 +365,9 @@ sub check_options {
         'dormant'       => \$o_dormant,
         'down'          => \$o_down,
         'W'             => \$o_weather,
-        'weather'       => \$o_weather
+        'weather'       => \$o_weather,
+        'ign-admindown' => \$o_ignore_admindown,
+        'ign-emptyalias' => \$o_ignore_emptyalias,
     );
     if (defined($o_help))    { help();      exit $ERRORS{"UNKNOWN"} }
     if (defined($o_version)) { p_version(); exit $ERRORS{"UNKNOWN"} }
@@ -489,6 +498,14 @@ sub check_options {
         print_usage();
         exit $ERRORS{"UNKNOWN"};
     }
+
+    #### check if --admin and --ign-admindown are put together.
+    #### --ign-admindown expects the open_state of the port to be used
+    if (defined($o_ignore_admindown) && defined($o_admin)) {
+        print "ERROR: --ign-admindown and -a are mutually exclusive. Please select only one.\n\n";
+        print_usage();
+        exit $ERRORS{"UNKNOWN"};
+    }
 }
 
 ########## MAIN #######
@@ -616,6 +633,31 @@ if (defined($o_highperf)) {
     $in_octet_table  = $in_octet_table_64;
 }
 
+# If --ign-admindown is set, we need to have admin status table
+my $admin_status_table;
+if (defined($o_ignore_admindown)) {
+    $admin_status_table = $session->get_table(Baseoid => $admin_table);
+
+    if (!defined($admin_status_table)) {
+        printf("ERROR: Admin status table : %s.\n", $session->error);
+        $session->close;
+        exit $ERRORS{"UNKNOWN"};
+    }
+}
+
+# If --ign-emptyalias is set, we need to have aliases table
+my $interfaces_aliases;
+if (defined($o_ignore_emptyalias)) {
+    $interfaces_aliases = $session->get_table(Baseoid => $alias_table);
+
+    if (!defined($interfaces_aliases)) {
+        printf("ERROR: Alias status table : %s.\n", $session->error);
+        $session->close;
+        exit $ERRORS{"UNKNOWN"};
+    }
+}
+
+
 # Select interface by regexp of exact match
 # and put the oid to query in an array
 
@@ -623,44 +665,65 @@ verb("Filter : $o_descr");
 foreach my $key (sort { $$resultat{$a} cmp $$resultat{$b} } keys %$resultat) {
     verb("OID : $key, Desc : $$resultat{$key}");
 
+    my $ignore = 0;
+    my $prefix = $query_table . ".";
+    my ($ifindex) = $key =~ /$prefix(\d+)$/;
+
+    # if ign-admindown is set, check the ifIndex against admin status
+    if (defined($o_ignore_admindown)) {
+	my $index = $admin_table . "." . $ifindex;
+        my $admstatus = $$admin_status_table{$index};
+        $ignore = 1 if ($admstatus == 2);
+    }
+
+    # if ign-emptyalias is set, check the ifIndex against alias string
+    if (defined($o_ignore_emptyalias)) {
+	my $index = $alias_table . "." . $ifindex;
+        my $alias = $$interfaces_aliases{$index};
+        $ignore = 1 if ($alias eq "");
+    }
+
     # test by regexp or exact match
     my $test
         = defined($o_noreg)
         ? $$resultat{$key} eq $o_descr
         : $$resultat{$key} =~ /$o_descr/;
-    if ($test) {
+    if ($test && !$ignore) {
 
         # get the index number of the interface
         my @oid_list = split(/\./, $key);
-        $tindex[$num_int] = pop(@oid_list);
-
-        # get the full description
-        $descr[$num_int] = $$resultat{$key};
-
-        # Get rid of special caracters (specially for Windows)
-        $descr[$num_int] =~ s/[[:cntrl:]]//g;
-
-        # put the admin or oper oid in an array
-        $oids[$num_int]
-            = defined($o_admin)
-            ? $admin_table . $tindex[$num_int]
-            : $oper_table . $tindex[$num_int];
-
-        # Put the performance oid
-        if (defined($o_perf) || defined($o_checkperf)) {
-            $oid_perf_inoct[$num_int]  = $in_octet_table . $tindex[$num_int];
-            $oid_perf_outoct[$num_int] = $out_octet_table . $tindex[$num_int];
-            $oid_speed[$num_int]       = $speed_table . $tindex[$num_int];
-            $oid_speed_high[$num_int]  = $speed_table_64 . $tindex[$num_int];
-            if (defined($o_ext_checkperf) || defined($o_perfe)) {
-                $oid_perf_indisc[$num_int]  = $in_discard_table . $tindex[$num_int];
-                $oid_perf_outdisc[$num_int] = $out_discard_table . $tindex[$num_int];
-                $oid_perf_inerr[$num_int]   = $in_error_table . $tindex[$num_int];
-                $oid_perf_outerr[$num_int]  = $out_error_table . $tindex[$num_int];
+        my $int_index = pop(@oid_list);
+        if (defined($o_noreg) && ($num_int > 0)) {
+            if ($tindex[$num_int-1] < $int_index) {
+                $num_int = 0;
             }
         }
-        verb("Name : $descr[$num_int], Index : $tindex[$num_int]");
-        $num_int++;
+        if (!defined($o_noreg) || ($num_int == 0)) {
+            $tindex[$num_int] = $int_index; 
+            # get the full description
+            $descr[$num_int]=$$resultat{$key};
+            # Get rid of special caracters (specially for Windows)
+            $descr[$num_int] =~ s/[[:cntrl:]]//g;
+            # put the admin or oper oid in an array
+            $oids[$num_int]= defined ($o_admin) ? $admin_table . "." . $tindex[$num_int]
+			: $oper_table . $tindex[$num_int];
+
+            # Put the performance oid 
+            if (defined($o_perf) || defined($o_checkperf)) {
+                $oid_perf_inoct[$num_int]= $in_octet_table . $tindex[$num_int];
+                $oid_perf_outoct[$num_int]= $out_octet_table . $tindex[$num_int];
+                $oid_speed[$num_int]=$speed_table . $tindex[$num_int];
+                $oid_speed_high[$num_int]=$speed_table_64 . $tindex[$num_int];
+                if (defined($o_ext_checkperf) || defined($o_perfe)) {
+                    $oid_perf_indisc[$num_int]= $in_discard_table . $tindex[$num_int];
+                    $oid_perf_outdisc[$num_int]= $out_discard_table . $tindex[$num_int];
+                    $oid_perf_inerr[$num_int]= $in_error_table . $tindex[$num_int];
+                    $oid_perf_outerr[$num_int]= $out_error_table . $tindex[$num_int];
+                }
+            }
+            verb("Name : $descr[$num_int], Index : $tindex[$num_int]");
+            $num_int++;
+        }
     }
 }
 
@@ -715,15 +778,18 @@ my ($print_out, $perf_out) = (undef, undef);
 # make all checks and output for all interfaces
 for (my $i = 0; $i < $num_int; $i++) {
     $print_out .= ", " if (defined($print_out));
-    $perf_out  .= " "  if (defined($perf_out));
+    
     my $usable_data = 1;
 
     # Get the status of the current interface
     my $int_status
         = defined($o_admin)
-        ? $$result{ $admin_table . $tindex[$i] }
+        ? $$result{ $admin_table . "." . $tindex[$i] }
         : $$result{ $oper_table . $tindex[$i] };
-
+    
+    # Add spaces only if necessary
+    $perf_out .= " " if (defined ($perf_out) && $int_status==2 ) ;
+    
     # Make the bandwith & error checks if necessary
     if (defined($o_checkperf) && $int_status == 1) {
         $temp_file_name = $descr[$i];
@@ -798,6 +864,7 @@ for (my $i = 0; $i < $num_int; $i++) {
                         # check if the counter is back to 0 after 2^32 / 2^64.
                         # First set the modulus depending on highperf counters or not
                         my $overfl_mod = defined($o_highperf) ? 18446744073709551616 : 4294967296;
+
                         my $secs = $timenow - $file_values[$j][0];
 
                         # Delta (2026-12): a lower counter is a wrap only if the rate it gives fits the interface.
@@ -906,7 +973,7 @@ for (my $i = 0; $i < $num_int; $i++) {
     }
 
     # Get rid of special caracters for performance in description
-    $descr[$i] =~ s/'\/\(\)/_/g;
+    $descr[$i] =~ s/['\/\(\).]/_/g;
     if (($int_status == $ok_val) || (defined($o_down) && $int_status == 2) || (defined($o_dormant) && $int_status == 5))
     {
         $num_ok++;
@@ -921,12 +988,12 @@ for (my $i = 0; $i < $num_int; $i++) {
                     $warn_factor /= $speed_real;
                     $warn_factor *= 100;    # now turn into displayed % : 0,1 = 10%
                 }
-                $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_in_prct'=";
+                $perf_out .= "'" . $descr[$i] . "_in_prct'=";
                 $perf_out .= sprintf("%.0f", $checkperf_out_raw[0] * 800 / $speed_real) . "%;";
                 $perf_out .= ($o_warn[0] != 0) ? sprintf("%.0f", $o_warn[0] * $warn_factor) . ";" : ";";
                 $perf_out .= ($o_crit[0] != 0) ? sprintf("%.0f", $o_crit[0] * $warn_factor) . ";" : ";";
                 $perf_out .= "0;100 ";
-                $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_out_prct'=";
+                $perf_out .= "'" . $descr[$i] . "_out_prct'=";
                 $perf_out .= sprintf("%.0f", $checkperf_out_raw[1] * 800 / $speed_real) . "%;";
                 $perf_out .= ($o_warn[1] != 0) ? sprintf("%.0f", $o_warn[1] * $warn_factor) . ";" : ";";
                 $perf_out .= ($o_crit[1] != 0) ? sprintf("%.0f", $o_crit[1] * $warn_factor) . ";" : ";";
@@ -942,12 +1009,12 @@ for (my $i = 0; $i < $num_int; $i++) {
                     } else {                   # just convert from K|M|G bps
                         $warn_factor = (defined($o_meg)) ? 1000000 : (defined($o_gig)) ? 1000000000 : 1000;
                     }
-                    $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_in_bps'=";
+                    $perf_out .= "'" . $descr[$i] . "_in_bps'=";
                     $perf_out .= sprintf("%.0f", $checkperf_out_raw[0] * 8) . ";";
                     $perf_out .= ($o_warn[0] != 0) ? $o_warn[0] * $warn_factor . ";" : ";";
                     $perf_out .= ($o_crit[0] != 0) ? $o_crit[0] * $warn_factor . ";" : ";";
                     $perf_out .= "0;" . $speed_real . " ";
-                    $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_out_bps'=";
+                    $perf_out .= "'" . $descr[$i] . "_out_bps'=";
                     $perf_out .= sprintf("%.0f", $checkperf_out_raw[1] * 8) . ";";
                     $perf_out .= ($o_warn[1] != 0) ? $o_warn[1] * $warn_factor . ";" : ";";
                     $perf_out .= ($o_crit[1] != 0) ? $o_crit[1] * $warn_factor . ";" : ";";
@@ -959,28 +1026,29 @@ for (my $i = 0; $i < $num_int; $i++) {
                     } else {                   # just convert from K|M|G bps
                         $warn_factor = (defined($o_meg)) ? 1048576 : (defined($o_gig)) ? 1073741824 : 1024;
                     }
-                    $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_in_Bps'=" . sprintf("%.0f", $checkperf_out_raw[0]) . ";";
+                    $perf_out .= "'" . $descr[$i] . "_in_Bps'=" . sprintf("%.0f", $checkperf_out_raw[0]) . ";";
                     $perf_out .= ($o_warn[0] != 0) ? $o_warn[0] * $warn_factor . ";" : ";";
                     $perf_out .= ($o_crit[0] != 0) ? $o_crit[0] * $warn_factor . ";" : ";";
                     $perf_out .= "0;" . $speed_real / 8 . " ";
-                    $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_out_Bps'=" . sprintf("%.0f", $checkperf_out_raw[1]) . ";";
+                    $perf_out .= "'" . $descr[$i] . "_out_Bps'=" . sprintf("%.0f", $checkperf_out_raw[1]) . ";";
                     $perf_out .= ($o_warn[1] != 0) ? $o_warn[1] * $warn_factor . ";" : ";";
                     $perf_out .= ($o_crit[1] != 0) ? $o_crit[1] * $warn_factor . ";" : ";";
                     $perf_out .= "0;" . $speed_real / 8 . " ";
                 }
             }
         } else {    # output in octet counter
-            $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_in_octet'=" . $$result{ $oid_perf_inoct[$i] } . "c ";
-            $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_out_octet'=" . $$result{ $oid_perf_outoct[$i] } . "c ";
+            $perf_out .= "'" . $descr[$i] . "_in_octet'=" . $$result{ $oid_perf_inoct[$i] } . "c ";
+            $perf_out .= "'" . $descr[$i] . "_out_octet'=" . $$result{ $oid_perf_outoct[$i] } . "c ";
         }
         if (defined($o_perfe)) {
-            $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_in_error'=" . $$result{ $oid_perf_inerr[$i] } . "c ";
-            $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_in_discard'=" . $$result{ $oid_perf_indisc[$i] } . "c ";
-            $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_out_error'=" . $$result{ $oid_perf_outerr[$i] } . "c ";
-            $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_out_discard'=" . $$result{ $oid_perf_outdisc[$i] } . "c ";
+            $perf_out .= "'" . $descr[$i] . "_in_error'=" . $$result{ $oid_perf_inerr[$i] } . "c ";
+            $perf_out .= "'" . $descr[$i] . "_in_discard'=" . $$result{ $oid_perf_indisc[$i] } . "c ";
+            $perf_out .= "'" . $descr[$i] . "_out_error'=" . $$result{ $oid_perf_outerr[$i] } . "c ";
+            $perf_out .= "'" . $descr[$i] . "_out_discard'=" . $$result{ $oid_perf_outdisc[$i] } . "c ";
         }
         if (defined($o_perfs)) {
-            $perf_out .= "'" . $descr[$i] =~ s/\./_/r . "_speed_bps'=" . $speed_real . " ";
+	    $speed_real = "" unless (defined($speed_real));
+            $perf_out .= "'" . $descr[$i] . "_speed_bps'=" . $speed_real . " ";
         }
         if (defined($o_weather) && $usable_data == 1) {
             $perf_out .= "in=" . sprintf("%.0f", $checkperf_out_raw[0]) . ";;;0;" . sprintf("%.0f", $speed_real / 8) . " ";
@@ -994,24 +1062,25 @@ alarm(0);
 
 # Check if all interface are OK
 if ($num_ok == $num_int) {
+    my $is_perf_defined = defined($perf_out) && defined($o_perf);
     if ($final_status == 0) {
         print $print_out, ":", $num_ok, " UP: OK";
-        if (defined($o_perf)) { print " | ", $perf_out; }
+        if ($is_perf_defined) { print " | ", $perf_out; }
         print "\n";
         exit $ERRORS{"OK"};
     } elsif ($final_status == 1) {
         print $print_out, ":(", $num_ok, " UP): WARNING";
-        if (defined($o_perf)) { print " | ", $perf_out; }
+        if ($is_perf_defined) { print " | ", $perf_out; }
         print "\n";
         exit $ERRORS{"WARNING"};
     } elsif ($final_status == 2) {
         print $print_out, ":(", $num_ok, " UP): CRITICAL";
-        if (defined($o_perf)) { print " | ", $perf_out; }
+        if ($is_perf_defined) { print " | ", $perf_out; }
         print "\n";
         exit $ERRORS{"CRITICAL"};
     } else {
         print $print_out, ":(", $num_ok, " UP): UNKNOWN";
-        if (defined($perf_out)) { print " | ", $perf_out; }
+        if ($is_perf_defined) { print " | ", $perf_out; }
         print "\n";
         exit $ERRORS{"UNKNOWN"};
     }
