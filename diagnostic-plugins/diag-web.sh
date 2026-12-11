@@ -83,7 +83,7 @@ done | awk -v top=$TOP '
   { site = $1; ip = ""
     for (i = 2; i <= 4; i++) if ($i ~ /^[0-9a-f.:]+$/ && $i ~ /[.:]/) { ip = $i; break }
     split($0, q, "\""); split(q[2], r, " "); path = r[2]; sub(/\?.*/, "", path); split(q[3], st, " ")
-    all++; s[site]++; a[ip]++; p[substr(path, 1, 70)]++; u[substr(q[6], 1, 70)]++; c[substr(st[1], 1, 1) "xx"]++ }
+    all++; s[site]++; a[ip]++; p[site " " substr(path, 1, 70)]++; u[substr(q[6], 1, 70)]++; c[substr(st[1], 1, 1) "xx"]++ }
   END {
     if (!all) { print "0\t0\tno requests in this minute"; exit }
     printf "0\t0\trequests %d from %d addresses\n", all, length(a)
