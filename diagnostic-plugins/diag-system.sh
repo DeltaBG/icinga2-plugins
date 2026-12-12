@@ -10,11 +10,21 @@ echo "== uptime";   uptime; who -b
 echo "== cpu";      nproc
 echo "== memory";   free -m
 echo "== disk";     df -hP -x tmpfs -x devtmpfs; df -iP -x tmpfs -x devtmpfs | awk '$5+0 > 80'
+# The command line shows what a process is (which script), but may hold a password: mask the usual forms here, on
+# the host, so it never reaches Icinga (the same forms as the assistant's core/redact.py), then cut it.
+mask() {
+  sed -E -e "s/((pass(word|wd)?|парола|pwd|secret|token|api[_-]?key)[[:space:]]*[=:][[:space:]]*['\"]?)[^[:space:]'\",;)]+/\1***/gI" \
+    -e "s/(--?[a-z_.-]*(pass|pwd|secret|token|key)[a-z_.-]*[[:space:]]+)[^[:space:]-][^[:space:]]*/\1***/gI" \
+    -e "s/(identified[[:space:]]+by[[:space:]]+)('[^']*'|\"[^\"]*\"|[^[:space:]]+)/\1***/gI" \
+    -e "s#(://[^/[:space:]:@]+:)[^/[:space:]@]+@#\1***@#g" \
+    -e "s/((^|[[:space:]])-p)[^[:space:]-][^[:space:]]*/\1***/g" | cut -c1-160
+}
 # %CPU of ps is the average since the process started: top's second sample is the last second
 echo "== top cpu, the last second"
-COLUMNS=200 top -b -n 2 -d 1 2>/dev/null | awk '/^top -/ {n++} n == 2 && $1 == "PID" {h = 1; print $1, $9, $10, $12; next}
-  h && k++ < 5 {print $1, $9, $10, $12}'
-echo "== top mem";  ps -eo pid,comm,%cpu,%mem --sort=-%mem | head -6
+echo "PID %CPU %MEM COMMAND"
+COLUMNS=200 top -b -n 2 -d 1 2>/dev/null | awk '/^top -/ {n++} n == 2 && $1 == "PID" {h = 1; next} h && k++ < 5 {print $1, $9, $10}' |
+  while read -r pid cpu mem; do echo "$pid $cpu $mem $(ps -o args= -p "$pid" 2>/dev/null || echo '?')"; done | mask
+echo "== top mem";  ps -eo pid,%cpu,%mem,args --sort=-%mem | head -6 | mask
 # the kernel killed a process for lack of memory (the whole host or a cgroup/LVE): how many of each, then the last
 echo "== oom kills, the last 24 hours (dmesg: since boot)"
 { journalctl -k --since -24h -o short-iso --no-pager -q 2>/dev/null || dmesg -T 2>/dev/null; } | awk '
