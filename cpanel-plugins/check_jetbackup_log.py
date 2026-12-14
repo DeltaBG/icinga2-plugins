@@ -38,7 +38,7 @@ def check(args):
                 raise ValueError('conflicting duplicate log ID {}'.format(log_id))
             jobs[job_id][log_id] = record
     if not jobs:
-        raise ValueError('No account backup results available')
+        return 0, 'No backup runs recorded in log(/var/log/jetbackup-monitor/results.log), make sure JetBackup hook and backups are configured. If this is a new host, wait for the first backup to complete and the hook to export results.'
 
     level = 0
     details = []
@@ -46,6 +46,8 @@ def check(args):
     for job_id, executions in sorted(jobs.items()):
         history = sorted(executions.values(), key=lambda item: item[0], reverse=True)
         runs = history[:args.count]
+        # Report the rolling seven-day volume independently of the alert window.
+        weekly_runs = sum(now - 7 * 86400 <= run[0] <= now for run in history)
         # Freshness considers all retained successes, outside the run window too.
         successful.extend(run[0] for run in history if run[2] == 'OK')
         # Preserve the specific JetBackup reason while sharing one Icinga state.
@@ -58,14 +60,16 @@ def check(args):
             level = 2
         elif warned and not args.ignore_warnings:
             level = max(level, 1)
-        details.append('{} [{}]: {} successful, {} failed, {} aborted, {} never finished, {} with warnings / {} runs'.format(
-            history[0][1], job_id, completed, failed, aborted, unfinished, warned, len(runs)))
+        details.append('{}: {} successful, {} failed, {} aborted, {} never finished, {} with warnings in last {} finished runs checked; {} finished runs recorded in last 7 days'.format(
+            history[0][1], completed, failed, aborted, unfinished, warned, len(runs), weekly_runs))
 
     # One successful account job satisfies the global age requirement.
     # Ignoring warnings never makes a partial backup count as successful.
     if successful:
-        age_seconds = max(0, now - max(successful))
-        details.append('latest successful backup {:.2f} days ago'.format(age_seconds / 86400.0))
+        latest_success = max(successful)
+        age_seconds = max(0, now - latest_success)
+        completed_at = time.strftime('%d.%m.%y %H:%Mh', time.localtime(latest_success))
+        details.append('latest successful backup {}'.format(completed_at))
         if age_seconds > args.max_age * 86400:
             level = 2
             details.append('exceeds maximum age of {:g} days'.format(args.max_age))
