@@ -1,16 +1,36 @@
 #!/bin/sh
 # Pending package updates of the host for the incident assistant, which picks the important ones for the host's
-# role. Read only: the package cache as it is (no apt update, no yum makecache), always OK, a few KB.
+# role. The package cache as it is; with --refresh it first fetches fresh package lists, stopped after REFRESH
+# seconds: apt-get update (apt writes a list only when it is whole, so a stop leaves the old one), yum/dnf makecache into
+# a cache of its own (a stopped dnf leaves a repo without metadata: the host's cache is not touched). Nothing is
+# installed. Always OK, a few KB.
 # Lines of packages: "S name installed -> new", S for a security update, "." for another.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "$#:$1" in 0:) refresh= ;; 1:--refresh) refresh=1 ;; *) echo "UNKNOWN - usage: $0 [--refresh]"; exit 3 ;; esac
 # yum reads its cache only as root, and only root sees every process's old libraries (CloudLinux: hidepid=2)
-[ "$(id -u)" = 0 ] || ! sudo -n -l "$0" >/dev/null 2>&1 || exec sudo -n "$0"
-MAX=300  # package lines at most
+[ "$(id -u)" = 0 ] || ! sudo -n -l "$0" "$@" >/dev/null 2>&1 || exec sudo -n "$0" "$@"
+MAX=300     # package lines at most
+REFRESH=180  # seconds for fresh lists (a CloudLinux host with cPanel: 160 s); with the two yum reads (45 s each) the check needs a timeout of 300 s
 t=$(mktemp -d) || exit 3
 trap 'rm -rf "$t"' EXIT
 : > "$t/sec"
 
+# fetch, or say why not: another apt/yum holds the lock (apt fails at once, yum waits), many or slow repos (the
+# timeout stops it: TERM, after 5 s KILL), dead repos (CentOS 7), no network
+fresh() {
+  s=$(date +%s)
+  timeout -k 5 "$REFRESH" "$@" > "$t/refresh" 2>&1
+  rc=$?
+  if [ $rc = 0 ]; then echo "refreshed now in $(( $(date +%s) - s )) s" > "$t/refreshed"
+  elif [ $rc = 124 ] || [ $rc = 137 ]; then echo "NOT refreshed: stopped after $REFRESH s (another apt/yum holds the lock? slow repos?), the cache above as it was" > "$t/refreshed"
+  else e=$(grep -v '^[[:space:]]*$' "$t/refresh"); e=$(printf '%s\n' "$e" | grep -iE '^(E:|Error|Cannot|Could not|Failed)' | head -1 || :)
+    [ -n "$e" ] || e=$(grep -v '^[[:space:]]*$' "$t/refresh" | tail -1)
+    echo "NOT refreshed (exit $rc): $(printf '%s' "$e" | cut -c1-200), the cache above as it was" > "$t/refreshed"
+  fi
+  return $rc
+}
 if command -v dpkg >/dev/null 2>&1 && command -v apt >/dev/null 2>&1; then
+  [ -z "$refresh" ] || fresh apt-get -q update
   # apt update ran last (apt-daily writes the stamp; pkgcache.bin is rebuilt after every update)
   for f in /var/lib/apt/periodic/update-success-stamp /var/cache/apt/pkgcache.bin; do
     [ -e "$f" ] && cache=$(stat -c %Y "$f") && break
@@ -22,8 +42,12 @@ if command -v dpkg >/dev/null 2>&1 && command -v apt >/dev/null 2>&1; then
 elif command -v rpm >/dev/null 2>&1; then
   y=$(command -v dnf || command -v yum)
   cache=$(find /var/cache/dnf /var/cache/yum -name repomd.xml -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
+  c=  # the cache to read: the host's, or the fresh one
+  if [ -n "$refresh" ] && fresh "$y" -q --setopt=cachedir="$t/cache" makecache; then
+    c=--setopt=cachedir=$t/cache cache=$(date +%s)
+  fi
   # -C: the cache only, no network; timeout: yum waits for its lock while another yum (upcp) runs
-  timeout 45 "$y" -C -q check-update > "$t/new" 2> "$t/err"  # 100: there are updates
+  timeout 45 "$y" -C -q $c check-update > "$t/new" 2> "$t/err"  # 100: there are updates
   rc=$?
   [ $rc = 124 ] && echo "timeout: $y waited 45 s (another yum holds the lock?)" >> "$t/err"
   [ $rc = 0 ] || [ $rc = 100 ] || echo unknown > "$t/fail"
@@ -32,7 +56,7 @@ elif command -v rpm >/dev/null 2>&1; then
     "$t/new" > "$t/names"
   # every advisory for the pending updates, "RHSA-2024:1234 Important/Sec. openssl-1:3.0.7-27.el9.x86_64": the name is
   # the NEVRA without version-release.arch. None at all: the repos have no advisories (CloudLinux 8), so unknown.
-  if [ ! -e "$t/fail" ] && timeout 45 "$y" -C -q updateinfo list > "$t/adv" 2>/dev/null && [ -s "$t/adv" ]; then
+  if [ ! -e "$t/fail" ] && timeout 45 "$y" -C -q $c updateinfo list > "$t/adv" 2>/dev/null && [ -s "$t/adv" ]; then
     awk '$2 ~ /Sec/ { n = $3; sub(/-[^-]+-[^-]+$/, "", n); print n }' "$t/adv" | sort -u > "$t/sec"
   else
     echo unknown > "$t/sec"
@@ -69,6 +93,7 @@ if [ -n "$cache" ]; then
 else
   echo "none"
 fi
+[ -s "$t/refreshed" ] && cat "$t/refreshed"
 [ -s "$t/err" ] && head -3 "$t/err"
 echo "== kernel and boot"
 echo "running $running, newest installed ${newest:-? (none in /boot)}, up since $(uptime -s 2>/dev/null || who -b)"
