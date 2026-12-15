@@ -1,0 +1,92 @@
+#!/bin/sh
+# Pending package updates of the host for the incident assistant, which picks the important ones for the host's
+# role. Read only: the package cache as it is (no apt update, no yum makecache), always OK, a few KB.
+# Lines of packages: "S name installed -> new", S for a security update, "." for another.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# yum reads its cache only as root, and only root sees every process's old libraries (CloudLinux: hidepid=2)
+[ "$(id -u)" = 0 ] || ! sudo -n -l "$0" >/dev/null 2>&1 || exec sudo -n "$0"
+MAX=300  # package lines at most
+t=$(mktemp -d) || exit 3
+trap 'rm -rf "$t"' EXIT
+: > "$t/sec"
+
+if command -v dpkg >/dev/null 2>&1 && command -v apt >/dev/null 2>&1; then
+  # apt update ran last (apt-daily writes the stamp; pkgcache.bin is rebuilt after every update)
+  for f in /var/lib/apt/periodic/update-success-stamp /var/cache/apt/pkgcache.bin; do
+    [ -e "$f" ] && cache=$(stat -c %Y "$f") && break
+  done
+  # "openssl/jammy-updates,jammy-security 3.0.2-0ubuntu1.19 amd64 [upgradable from: 3.0.2-0ubuntu1.18]";
+  # the security suite is "-security", on Debian 10 and older "<release>/updates"
+  apt list --upgradable 2>/dev/null | awk '/upgradable from/ { old = $NF; sub(/\]$/, "", old); n = $1; sub(/\/.*/, "", n)
+    print ($1 ~ /-security|\/updates/ ? "S" : "."), n, old, "->", $2 }' > "$t/up"
+elif command -v rpm >/dev/null 2>&1; then
+  y=$(command -v dnf || command -v yum)
+  cache=$(find /var/cache/dnf /var/cache/yum -name repomd.xml -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
+  # -C: the cache only, no network; timeout: yum waits for its lock while another yum (upcp) runs
+  timeout 45 "$y" -C -q check-update > "$t/new" 2> "$t/err"  # 100: there are updates
+  rc=$?
+  [ $rc = 124 ] && echo "timeout: $y waited 45 s (another yum holds the lock?)" >> "$t/err"
+  [ $rc = 0 ] || [ $rc = 100 ] || echo unknown > "$t/fail"
+  # "name.arch version repo"; yum wraps a long name onto a line of its own
+  awk '/^Obsoleting/ { exit } { $0 = p $0; p = "" } NF > 0 && NF < 3 { p = $0 " "; next } NF == 3 && $1 ~ /\./ { print $1, $2 }' \
+    "$t/new" > "$t/names"
+  # every advisory for the pending updates, "RHSA-2024:1234 Important/Sec. openssl-1:3.0.7-27.el9.x86_64": the name is
+  # the NEVRA without version-release.arch. None at all: the repos have no advisories (CloudLinux 8), so unknown.
+  if [ ! -e "$t/fail" ] && timeout 45 "$y" -C -q updateinfo list > "$t/adv" 2>/dev/null && [ -s "$t/adv" ]; then
+    awk '$2 ~ /Sec/ { n = $3; sub(/-[^-]+-[^-]+$/, "", n); print n }' "$t/adv" | sort -u > "$t/sec"
+  else
+    echo unknown > "$t/sec"
+  fi
+  if [ -s "$t/names" ]; then
+    # shellcheck disable=SC2046
+    rpm -q --qf '%{NAME}.%{ARCH} %{VERSION}-%{RELEASE}\n' $(cut -d' ' -f1 "$t/names") 2>/dev/null > "$t/old"
+    awk 'FILENAME == ARGV[1] { s[$1] = 1; next } FILENAME == ARGV[2] { old[$1] = $2; next }
+      { n = $1; sub(/\.[^.]*$/, "", n); print (n in s ? "S" : "."), n, (old[$1] ? old[$1] : "?"), "->", $2 }' \
+      "$t/sec" "$t/old" "$t/names" > "$t/up"
+  else
+    : > "$t/up"
+  fi
+else
+  echo "UNKNOWN - neither apt nor rpm"; exit 3
+fi
+
+pending=$(wc -l < "$t/up" | tr -d ' ')
+security="$(grep -c '^S' "$t/up") security"
+[ "$(cat "$t/sec")" = unknown ] && [ "$pending" -gt 0 ] && security="? security (no advisories in the repos)"
+[ -e "$t/fail" ] && pending="?" && security="? security"
+running=$(uname -r)
+newest=$(ls /boot/vmlinuz-* 2>/dev/null | grep -v rescue | sed 's|^/boot/vmlinuz-||' | sort -V | tail -1)
+[ -n "$newest" ] && [ "$newest" != "$running" ] && reboot=", reboot needed" || reboot=
+[ -e /var/run/reboot-required ] && reboot=", reboot needed"
+
+echo "OK - $pending pending, $security$reboot"
+[ "$(id -u)" = 0 ] || echo "(not root: the yum cache and other users' processes may not show)"
+echo "== os"
+if [ -r /etc/os-release ]; then . /etc/os-release; echo "$ID $VERSION_ID ($PRETTY_NAME)"; else cat /etc/redhat-release 2>/dev/null; fi
+echo "== package cache"
+if [ -n "$cache" ]; then
+  echo "updated $(date -d "@$cache" '+%Y-%m-%d %H:%M'), $(( ($(date +%s) - cache) / 3600 )) h ago"
+else
+  echo "none"
+fi
+[ -s "$t/err" ] && head -3 "$t/err"
+echo "== kernel and boot"
+echo "running $running, newest installed ${newest:-? (none in /boot)}, up since $(uptime -s 2>/dev/null || who -b)"
+[ -e /var/run/reboot-required ] && echo "reboot-required by: $(sort -u /var/run/reboot-required.pkgs 2>/dev/null | tr '\n' ' ')"
+# a process still maps a library or program that an update replaced: the old code runs until it restarts
+echo "== processes on replaced libraries (service or process: count)"
+for m in /proc/[0-9]*/maps; do
+  grep -qE ' /(usr/)?(lib|lib64|libexec|bin|sbin)/[^ ]* \(deleted\)$' "$m" 2>/dev/null || continue
+  p=${m%/maps}
+  u=$(grep -o '[^/]*\.service' "$p/cgroup" 2>/dev/null | tail -1)
+  echo "${u:-$(cat "$p/comm" 2>/dev/null)}"
+done | sort | uniq -c | sort -rn | awk 'NR <= 20 { print $2 ": " $1 } END { if (NR == 0) print "none"; else if (NR > 20) print "(and " NR - 20 " more)" }'
+echo "== listening tcp (process: ports)"
+ss -ltnp 2>/dev/null | awk 'NR > 1 { n = split($4, a, ":"); name = "?"
+    if (match($0, /users:\(\("[^"]+"/)) name = substr($0, RSTART + 9, RLENGTH - 10)
+    gsub(/ /, "_", name); print name, a[n] }' | sort -k1,1 -k2,2n -u |
+  awk '{ p[$1] = p[$1] (p[$1] ? "," : "") $2 } END { for (k in p) print k ": " p[k] }' | sort | head -20
+echo "== pending: $pending"
+sort -k1,1r -k2,2 "$t/up" | head -"$MAX"
+[ "$pending" != "?" ] && [ "$pending" -gt "$MAX" ] && echo "(and $((pending - MAX)) more)"
+exit 0
