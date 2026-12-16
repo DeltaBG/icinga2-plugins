@@ -54,37 +54,56 @@ tail -c 8000000 /var/log/chkservd.log 2>/dev/null | awk -v since="$SINCE" '
         if (disk !~ /status:ok/ && disk) { gsub(/ \.\.\. /, " ", disk); print "0\tdisks: " substr(disk, index(disk, "Disk check") + 15, 200) } }' |
   sort -rn | head -$((TOP + 2)) | cut -f2-
 
-LOG=/etc/apache2/logs/error_log
+# the web server's error log and those rotated out of it in the last 24 hours, oldest first: cPanel rotates it at
+# 1 GB, a few times a day on a busy server (error_log.2026_12_15.01); the gzipped ones are older
+LOGS=$(find /etc/apache2/logs/ -maxdepth 1 -name 'error_log*' ! -name '*.gz' -mmin -1500 -printf '%T@ %p\n' | sort -n | cut -d' ' -f2)
+logs() { slow grep -hE "$1" $LOGS; }
+echo "(error logs read: $(echo $LOGS | wc -w))"
 if [ -d /usr/local/lsws ]; then
-  echo "== litespeed $(cat /usr/local/lsws/VERSION 2>/dev/null): errors and warnings by kind ($LOG)"
+  echo "== litespeed $(cat /usr/local/lsws/VERSION 2>/dev/null): errors and warnings by kind (/etc/apache2/logs/error_log)"
   # 2026-12-16 16:33:58.123 [ERROR] [3422598] [T0] [ip:port:HTTP2-1#APVH_site:443] message
-  slow grep -E '^20[0-9-]{8} [0-9:.]+ \[(ERROR|WARN|CRIT)\]' "$LOG" | awk -v since="$SINCE" 'substr($0, 1, 16) >= since' |
+  logs '^20[0-9-]{8} [0-9:.]+ \[(ERROR|WARN|CRIT)\]' | awk -v since="$SINCE" 'substr($0, 1, 16) >= since' |
     sed -E 's/^(.{16})[^[]*\[(ERROR|WARN|CRIT)\] \[[0-9]+\] \[T[0-9]+\] /\1\t\2 /; s/\[[^]#]*#APVH_([^]:]*)[^]]*\]/[\1]/g
       s/APVH_//g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g
-      s/\t.*bot detected for vhost.*DetectByWAF.*/\tWAF of litespeed blocked bots (all sites)/' | cut -c1-140 | kinds
-  echo "== litespeed: workers hanging (disk I/O blocking), by hour"
-  slow grep -hE 'I/O blocking|hanging for' "$LOG" /usr/local/lsws/logs/error.log | awk -v since="$SINCE" '
-    substr($0, 1, 16) >= since { n[substr($0, 1, 13) ":00"]++; all++ } END { if (!all) print "none"
-      else { for (h in n) print substr(h, 6) " " n[h]; print all " in all" } }' | sort
+      s/\t.*bot detected for vhost.*DetectByWAF.*/\tWAF of litespeed blocked bots (all sites)/
+      s/\tWARN Worker Pid: N, possible disk I\/O blocking.*/\tWARN Worker Pid: N, possible disk I\/O blocking (a line a second while it hangs: see below)/' |
+    cut -c1-140 | kinds 10
+  # "Worker Pid: 3325028, possible disk I/O blocking, hanging for 344 seconds." every second while it hangs;
+  # the watchdog ends it with "Pid: 3325028, not responding, send SIGABRT!"
+  echo "== litespeed: workers that hung (disk I/O blocking), each from the first to the last line"
+  logs 'I/O blocking|hanging for|not responding, send SIGABRT' | awk -v since="$SINCE" 'substr($0, 1, 16) >= since {
+      t = substr($0, 6, 14); if (!match($0, /Pid: [0-9]+/)) next; p = substr($0, RSTART + 5, RLENGTH - 5)
+      if (/not responding/) { killed[p] = 1; next }
+      if (!(p in f)) { f[p] = t; order[++n] = p } l[p] = t; if (match($0, /for [0-9]+ seconds/)) s[p] = substr($0, RSTART + 4, RLENGTH - 12) }
+    END { if (!n) { print "none"; exit } for (i = 1; i <= n; i++) if (order[i] in killed) k++
+      print n " workers hung, " k + 0 " of them killed by the watchdog"
+      for (i = n > 12 ? n - 11 : 1; i <= n; i++) { p = order[i]; printf "%s – %s worker %s, %s s%s\n", f[p], substr(l[p], 7), p, s[p], p in killed ? ", killed" : "" } }'
+  echo "== litespeed: external apps it killed (extappkill: hung or over a limit), by program"
+  logs 'sendKillCmdToWatchdog' | awk -v since="$SINCE" 'substr($0, 1, 16) >= since && match($0, /:[a-z_0-9]+.\.$/) {
+      a = substr($0, RSTART + 1, RLENGTH - 3); n[a]++; if (!(a in f)) f[a] = substr($0, 6, 11); l[a] = substr($0, 6, 11) }
+    END { for (a in n) print n[a] "× " a " (" f[a] " – " l[a] ")" }' | sort -rn | grep . || echo none
   echo "== litespeed: restarts (lsrestart.log; reload is cPanel applying a change)"
   tail -c 300000 /usr/local/lsws/logs/lsrestart.log 2>/dev/null | awk -v since="$SINCE" "$MONTHS"'
     /^[A-Z][a-z][a-z] [A-Z][a-z][a-z] +[0-9]+ [0-9:]+ [A-Z]+ [0-9]{4}$/ { t = sprintf("%s-%s-%02d %s", $6, mon[$2], $3, substr($4, 1, 5)); next }
     /LSWS running/ && t >= since { a = $1; sub(/,$/, "", a); n[a]++; if (a !~ /reload|condrestart|status/) { last[++k] = substr(t, 6) " " a } }
     END { for (a in n) s = s (s ? ", " : "") a " " n[a]; print s ? s : "none"; for (i = k > 5 ? k - 4 : 1; i <= k; i++) print last[i] }'
 else
-  echo "== apache: errors by kind ($LOG)"
+  echo "== apache: errors by kind (/etc/apache2/logs/error_log)"
   # [Wed Dec 16 12:12:07.965543 2026] [proxy:error] [pid 1:tid 2] [client ip:port] AH01114: message
-  slow grep -E '^\[[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9 ][0-9] [0-9:.]+ [0-9]{4}\] \[[a-z_0-9]*:(error|crit|alert|emerg)\]' "$LOG" |
+  logs '^\[[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9 ][0-9] [0-9:.]+ [0-9]{4}\] \[[a-z_0-9]*:(error|crit|alert|emerg)\]' |
     awk -v since="$SINCE" "$MONTHS"'{ t = sprintf("%s-%s-%02d %s", substr($5, 1, 4), mon[$2], $3, substr($4, 1, 5))
       if (t >= since) { sub(/^\[[^]]*\] /, ""); print t "\t" $0 } }' |
     sed -E 's/\[pid [^]]*\] //; s/\[client [^]]*\] //; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g
-      s/\t.*ModSecurity: Access denied.*/\tModSecurity blocked requests (all rules)/' | cut -c1-140 | kinds
+      s/\t.*ModSecurity: Access denied.*/\tModSecurity blocked requests (all rules)/' | cut -c1-140 | kinds 10
 fi
 echo "== core dumps"
 slow coredumpctl list --since=-24h --no-pager --no-legend | awk 'NR == FNR { u[$1] = $2; next }
   { exe = $10; sub(/.*\//, "", exe); k = exe " signal " $8 " (user " ($6 in u ? u[$6] : $6) ")"; n[k]++; if (!(k in f)) f[k] = $2 " " substr($3, 1, 5); l[k] = $2 " " substr($3, 1, 5) }
   END { for (k in n) printf "%d× %s (%s – %s)\n", n[k], k, substr(f[k], 6), substr(l[k], 6) }' "$U" - |
   sort -rn | head -$TOP | grep . || echo "systemd-coredump: none"
+echo "by day, the last 7 days:"
+slow coredumpctl list --since=-7d --no-pager --no-legend | awk '{ e = $10; sub(/.*\//, "", e); n[substr($2, 6) " " e]++ }
+  END { for (k in n) print k " " n[k] }' | sort | tr '\n' ';' | sed 's/;$/\n/; s/;/; /g'
 [ -d /tmp/lshttpd/bak_core ] && echo "litespeed bak_core: $(find /tmp/lshttpd/bak_core -type f -mmin -1440 | wc -l) new, $(du -sh /tmp/lshttpd/bak_core | cut -f1) in all"
 
 echo "== php-fpm pools at max_children"
