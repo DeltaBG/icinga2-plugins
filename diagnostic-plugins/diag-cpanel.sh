@@ -1,0 +1,170 @@
+#!/bin/sh
+# What happened on a cPanel server in the last 24 hours, for the incident assistant: read only, always OK, a few KB.
+# Counts by kind with the first and last time, from cPanel's own logs: chkservd (failed checks and restarts of
+# services), the web server's error log (Apache or LiteSpeed, which on cPanel writes to Apache's error_log), its
+# restarts and core dumps, php-fpm pools at max_children, CloudLinux LVE faults and OOM kills by account,
+# Imunify360/ImunifyAV, exim and MySQL/MariaDB. Each part is skipped when the server does not have it.
+# The logs are big (1 GB a day): fixed patterns through grep, the rest of the work on the last few MB only, at idle
+# priority and with a timeout. cPanel users and site names leave the host, never addresses, IPs or paths in /home.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/cpanel/3rdparty/bin
+# the logs and the tools are root's: run as root through sudo when /etc/sudoers.d/icinga allows this script
+[ "$(id -u)" = 0 ] || ! sudo -n -l "$0" >/dev/null 2>&1 || exec sudo -n "$0"
+[ -d /usr/local/cpanel ] || { echo "OK - not a cPanel server"; exit 0; }  # the check may be on every client host
+export LC_ALL=C
+TOP=6
+T=60  # seconds for one tool or one log
+SINCE=$(date -d '-24 hours' '+%Y-%m-%d %H:%M')
+HOUR=$(date -d '-1 hour' '+%Y-%m-%d %H:%M')
+slow() { timeout "$T" nice -n 19 ionice -c 3 "$@" 2>/dev/null; }
+
+# "count× what (first – last)" from lines "YYYY-MM-DD HH:MM<TAB>what", the most frequent first
+kinds() {
+  awk -F'\t' '{ n[$2]++; if (!($2 in f)) f[$2] = $1; l[$2] = $1 }
+    END { for (k in n) printf "%d\t%s\t%s\t%s\n", n[k], f[k], l[k], k }' |
+  sort -rn | head -"${1:-$TOP}" | awk -F'\t' '{ printf "%d× %s (%s – %s)\n", $1, $4, substr($2, 6), substr($3, 6) }'
+}
+# month names to numbers, for the logs that write "Dec 16" or "16-Dec-2026"
+MONTHS='BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", m, " "); for (i = 1; i <= 12; i++) mon[m[i]] = sprintf("%02d", i) }'
+U=$(mktemp) || exit 3  # "uid name" of the users, for LVE ids and core dumps
+trap 'rm -f "$U"' EXIT
+awk -F: '{ print $3, $1 }' /etc/passwd > "$U"
+
+main() {
+echo "OK - cpanel snapshot, the last 24 hours (since $SINCE)"
+[ "$(id -u)" = 0 ] || echo "(not root: most logs and tools are not readable)"
+
+echo "== cpanel"
+echo "version v$(cat /usr/local/cpanel/version 2>/dev/null), $(grep -h '^CPANEL=' /etc/cpupdate.conf 2>/dev/null)"
+u=$(ls -t /var/cpanel/updatelogs/update.*.log 2>/dev/null | head -1)
+[ -n "$u" ] && echo "last update (upcp) $(date -r "$u" '+%F %R'): $(grep -q 'Completed all updates' "$u" && echo completed ||
+  echo "NOT completed: $(grep -E '\[(E|ERROR)\]|[Ff]ailed' "$u" | tail -1 | cut -c1-160)")"
+
+echo "== chkservd: services cPanel found down and restarted"
+tail -c 8000000 /var/log/chkservd.log 2>/dev/null | awk -v since="$SINCE" '
+  /^\[20[0-9][0-9]-/ { t = substr($0, 2, 16); on = t >= since; if (on && /Disk check/) disk = $0; next }
+  !on { next }
+  /^[a-z0-9_]+ \[\[/ { s = $1 }
+  /:-\]/ && s { fail[s]++; if (!(s in f)) { f[s] = t; any++ } l[s] = t }
+  match($0, /Restarting [a-z0-9_]+/) { r = substr($0, RSTART + 11, RLENGTH - 11); restart[r]++; if (!(r in f)) { f[r] = t; any++ } l[r] = t }
+  match($0, /notify:failed service:[a-z0-9_]+/) { notified[substr($0, RSTART + 22, RLENGTH - 22)]++ }
+  match($0, /notify:recovered service:[a-z0-9_]+/) { recovered[substr($0, RSTART + 25, RLENGTH - 25)]++ }
+  END { for (s in f) printf "%d\t%s: %d failed checks, %d restarts, %d down notices, %d recovered (%s – %s)\n",
+          fail[s] + restart[s], s, fail[s], restart[s], notified[s], recovered[s], substr(f[s], 6), substr(l[s], 6)
+        if (!any) print "0\tnone"
+        if (disk !~ /status:ok/ && disk) { gsub(/ \.\.\. /, " ", disk); print "0\tdisks: " substr(disk, index(disk, "Disk check") + 15, 200) } }' |
+  sort -rn | head -$((TOP + 2)) | cut -f2-
+
+LOG=/etc/apache2/logs/error_log
+if [ -d /usr/local/lsws ]; then
+  echo "== litespeed $(cat /usr/local/lsws/VERSION 2>/dev/null): errors and warnings by kind ($LOG)"
+  # 2026-12-16 16:33:58.123 [ERROR] [3422598] [T0] [ip:port:HTTP2-1#APVH_site:443] message
+  slow grep -E '^20[0-9-]{8} [0-9:.]+ \[(ERROR|WARN|CRIT)\]' "$LOG" | awk -v since="$SINCE" 'substr($0, 1, 16) >= since' |
+    sed -E 's/^(.{16})[^[]*\[(ERROR|WARN|CRIT)\] \[[0-9]+\] \[T[0-9]+\] /\1\t\2 /; s/\[[^]#]*#APVH_([^]:]*)[^]]*\]/[\1]/g
+      s/APVH_//g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g
+      s/\t.*bot detected for vhost.*DetectByWAF.*/\tWAF of litespeed blocked bots (all sites)/' | cut -c1-140 | kinds
+  echo "== litespeed: workers hanging (disk I/O blocking), by hour"
+  slow grep -hE 'I/O blocking|hanging for' "$LOG" /usr/local/lsws/logs/error.log | awk -v since="$SINCE" '
+    substr($0, 1, 16) >= since { n[substr($0, 1, 13) ":00"]++; all++ } END { if (!all) print "none"
+      else { for (h in n) print substr(h, 6) " " n[h]; print all " in all" } }' | sort
+  echo "== litespeed: restarts (lsrestart.log; reload is cPanel applying a change)"
+  tail -c 300000 /usr/local/lsws/logs/lsrestart.log 2>/dev/null | awk -v since="$SINCE" "$MONTHS"'
+    /^[A-Z][a-z][a-z] [A-Z][a-z][a-z] +[0-9]+ [0-9:]+ [A-Z]+ [0-9]{4}$/ { t = sprintf("%s-%s-%02d %s", $6, mon[$2], $3, substr($4, 1, 5)); next }
+    /LSWS running/ && t >= since { a = $1; sub(/,$/, "", a); n[a]++; if (a !~ /reload|condrestart|status/) { last[++k] = substr(t, 6) " " a } }
+    END { for (a in n) s = s (s ? ", " : "") a " " n[a]; print s ? s : "none"; for (i = k > 5 ? k - 4 : 1; i <= k; i++) print last[i] }'
+else
+  echo "== apache: errors by kind ($LOG)"
+  # [Wed Dec 16 12:12:07.965543 2026] [proxy:error] [pid 1:tid 2] [client ip:port] AH01114: message
+  slow grep -E '^\[[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9 ][0-9] [0-9:.]+ [0-9]{4}\] \[[a-z_0-9]*:(error|crit|alert|emerg)\]' "$LOG" |
+    awk -v since="$SINCE" "$MONTHS"'{ t = sprintf("%s-%s-%02d %s", substr($5, 1, 4), mon[$2], $3, substr($4, 1, 5))
+      if (t >= since) { sub(/^\[[^]]*\] /, ""); print t "\t" $0 } }' |
+    sed -E 's/\[pid [^]]*\] //; s/\[client [^]]*\] //; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g
+      s/\t.*ModSecurity: Access denied.*/\tModSecurity blocked requests (all rules)/' | cut -c1-140 | kinds
+fi
+echo "== core dumps"
+slow coredumpctl list --since=-24h --no-pager --no-legend | awk 'NR == FNR { u[$1] = $2; next }
+  { exe = $10; sub(/.*\//, "", exe); k = exe " signal " $8 " (user " ($6 in u ? u[$6] : $6) ")"; n[k]++; if (!(k in f)) f[k] = $2 " " substr($3, 1, 5); l[k] = $2 " " substr($3, 1, 5) }
+  END { for (k in n) printf "%d× %s (%s – %s)\n", n[k], k, substr(f[k], 6), substr(l[k], 6) }' "$U" - |
+  sort -rn | head -$TOP | grep . || echo "systemd-coredump: none"
+[ -d /tmp/lshttpd/bak_core ] && echo "litespeed bak_core: $(find /tmp/lshttpd/bak_core -type f -mmin -1440 | wc -l) new, $(du -sh /tmp/lshttpd/bak_core | cut -f1) in all"
+
+echo "== php-fpm pools at max_children"
+for f in /opt/cpanel/ea-php*/root/usr/var/log/php-fpm/error.log /opt/alt/php*/var/log/php-fpm.log; do [ -f "$f" ] && tail -c 2000000 "$f"; done |
+  awk -v since="$SINCE" "$MONTHS"'/max_children/ { split(substr($1, 2), d, "-"); t = sprintf("%s-%s-%s %s", d[3], mon[d[2]], d[1], substr($2, 1, 5))
+    if (t >= since && match($0, /\[pool [^]]*\].*setting \([0-9]+\)/)) { p = substr($0, RSTART + 6, RLENGTH - 6); sub(/\].*\(/, " (max ", p); print t "\t" p } }' | kinds |
+  grep . || echo none
+
+if [ -f /etc/cloudlinux-release ]; then
+  echo "== cloudlinux: accounts that hit their LVE limits (faults)"
+  slow lveinfo --period=1d --by-fault=any --limit=$TOP --show-columns ID,EPf,PMemF,NprocF,IOf,IOPSf,CPUf --csv |
+    awk -F, 'NR == FNR { split($0, a, " "); u[a[1]] = a[2]; next } FNR > 1 && $1 ~ /^[0-9]+$/ {
+      s = ""; for (i = 2; i <= 7; i++) if ($i > 0) s = s (s ? ", " : "") h[i] " " $i; if (s) print ($1 in u ? u[$1] : "lve " $1) ": " s }
+      FNR == 1 { for (i = 2; i <= 7; i++) h[i] = $i }' "$U" - | grep . || echo none
+  echo "== cloudlinux: processes the kernel killed for an account's memory limit (LVE), and outside LVE"
+  slow journalctl -k --since -24h --no-pager -q | awk 'NR == FNR { split($0, a, " "); u[a[1]] = a[2]; next }
+    match($0, /oom_memcg=\/lve[0-9]+/) { id = substr($0, RSTART + 14, RLENGTH - 14); n[id in u ? u[id] : "lve " id]++ }
+    /Out of memory: Killed process/ { out++ }
+    END { for (k in n) print n[k] " " k | "sort -rn | head -'$TOP'"; close("sort -rn | head -'$TOP'")
+      print "outside LVE (the whole server): " out + 0 }' "$U" -
+fi
+
+if command -v imunify360-agent >/dev/null 2>&1; then
+  echo "== imunify"
+  slow imunify360-agent malware malicious list --json --limit 1000 | tr '{' '\n' | awk '
+    /"max_count"/ { match($0, /"max_count": [0-9]+/); total = substr($0, RSTART + 13, RLENGTH - 13) }
+    match($0, /"username": "[^"]*"/) { n[substr($0, RSTART + 13, RLENGTH - 14)]++ }
+    match($0, /"license_type": "[^"]*"/) { lic = substr($0, RSTART + 17, RLENGTH - 18) }
+    END { print lic ": malicious files " total + 0; for (k in n) print n[k] " " k | "sort -rn | head -5 | sed \"s/^/  account: /\"" }'
+  slow imunify360-agent get --period 1d --json --limit 5000 | tr '{' '\n' | grep -o '"name": "[^"]*"' |
+    cut -d'"' -f4 | sort | uniq -c | sort -rn | head -$TOP | awk '{ c = $1; $1 = ""; print "incidents" $0 ": " c }'
+fi
+
+if command -v exim >/dev/null 2>&1; then
+  echo "== exim"
+  echo "queue $(slow exim -bpc), frozen $(slow exiqgrep -zc | awk '{print $1}')"
+  [ -s /var/log/exim_paniclog ] && awk -v since="$SINCE" 'substr($0, 1, 16) >= since { n++; l = $0 }
+    END { if (n) print "paniclog: " n " lines, the last: " substr(l, 21, 150) }' /var/log/exim_paniclog
+  # who sends: U= a script of the account, A=dovecot_*: a mailbox logged in over SMTP, by its domain's account
+  tail -c 30000000 /var/log/exim_mainlog 2>/dev/null | awk -v since="$SINCE" -v hour="$HOUR" '
+    NR == FNR { sub(/:/, "", $1); d[$1] = $2; next }
+    { t = substr($0, 1, 16) } t < since { next }
+    / <= / && t >= hour { who = ""; if (match($0, / U=[^ ]+/)) who = substr($0, RSTART + 3, RLENGTH - 3) " (script)"
+      else if (match($0, / A=dovecot_[a-z]+:[^ ]+/)) { a = substr($0, RSTART, RLENGTH); sub(/.*@/, "", a); who = (a in d ? d[a] : a) " (smtp login)" }
+      if (who) n[who]++; all++ }
+    /exceeded the max emails per hour/ && match($0, /Domain [^ ]+/) { a = substr($0, RSTART + 7, RLENGTH - 7); over[a in d ? d[a] : a]++ }
+    /max defers and failures/ && match($0, /Domain [^ ]+/) { a = substr($0, RSTART + 7, RLENGTH - 7); defers[a in d ? d[a] : a]++ }
+    END { print "sent in the last hour: " all + 0
+      for (k in n) printf "%d %s\n", n[k], k | "sort -rn | head -5 | sed \"s/^/  /\""; close("sort -rn | head -5 | sed \"s/^/  /\"")
+      for (k in over) print "over the max emails per hour (24 h): " k " " over[k]
+      for (k in defers) print "over the max defers and failures (24 h): " k " " defers[k] }' /etc/userdomains -
+fi
+
+if command -v mysqladmin >/dev/null 2>&1; then
+  echo "== mysql"
+  slow mysqladmin status variables extended-status | awk -F'|' '
+    /^Uptime:/ { split($0, a, " "); up = a[2] }
+    $2 ~ /^ max_connections / { max = $3 + 0 } $2 ~ /^ Max_used_connections / { used = $3 + 0 }
+    $2 ~ /^ Threads_connected / { now = $3 + 0 } $2 ~ /^ Aborted_connects / { ab = $3 + 0 }
+    END { if (up == "") { print "mysqladmin did not answer"; exit }
+      printf "up %d h (restarted in the last 24 h: %s), connections now %d, the most since start %d of %d, refused or failed %d\n",
+        up / 3600, up < 86400 ? "YES" : "no", now, used, max, ab }'
+  e=$(ls -t /var/lib/mysql/*.err /var/log/mysqld.log /var/log/mariadb/mariadb.log 2>/dev/null | head -1)
+  if [ -n "$e" ]; then
+    echo "error log $(du -h "$e" | cut -f1), errors and warnings by kind:"
+    # 2026-12-16  0:48:26 1436872 [ERROR] mariadbd: The table '(temporary)' is full
+    tail -c 20000000 "$e" | awk -v since="$SINCE" '$3 ~ /^\[(ERROR|Warning)\]$/ || $4 ~ /^\[(ERROR|Warning)\]$/ {
+        split($2, h, ":"); t = sprintf("%s %02d:%s", $1, h[1], h[2]); if (t < since) next
+        sub(/^[^[]*/, ""); print t "\t" $0 }' |
+      sed -E "s/'[^']*'/Q/g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g; s/connection N to db: Q user: Q host: Q/connection/" | cut -c1-120 | kinds
+  fi
+fi
+
+echo "== cphulk: logins blocked"
+tail -c 2000000 /usr/local/cpanel/logs/cphulkd.log 2>/dev/null | awk -v since="$SINCE" '
+  /Login Blocked/ && substr($0, 2, 16) >= since && match($0, /\[Service\]=\[[^]]*\]/) { n[substr($0, RSTART + 11, RLENGTH - 12)]++; all++ }
+  END { for (s in n) r = r (r ? ", " : "") s " " n[s]; print all ? all " (" r ")" : "none" }'
+}
+
+# nothing that points at a person or a client leaves the host: addresses, IPs, files in the accounts
+main 2>/dev/null | sed -E 's/[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}/EMAIL/g
+  s/\b[0-9]{1,3}(\.[0-9]{1,3}){3}\b/IP/g; s#(/home[0-9]*/[^/ ]+)/[^] ,)]*#\1/…#g' | head -c 12000
+exit 0
