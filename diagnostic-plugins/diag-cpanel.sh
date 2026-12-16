@@ -159,13 +159,15 @@ fi
 
 if command -v mysqladmin >/dev/null 2>&1; then
   echo "== mysql"
-  slow mysqladmin status variables extended-status | awk -F'|' '
+  # when it started, so a restart can be set against the rest by its time
+  up=$(slow mysqladmin status 2>/dev/null | awk '{ print $2 }')
+  slow mysqladmin status variables extended-status | awk -F'|' -v start="$(date -d "-${up:-0} sec" '+%m-%d %H:%M')" '
     /^Uptime:/ { split($0, a, " "); up = a[2] }
     $2 ~ /^ max_connections / { max = $3 + 0 } $2 ~ /^ Max_used_connections / { used = $3 + 0 }
     $2 ~ /^ Threads_connected / { now = $3 + 0 } $2 ~ /^ Aborted_connects / { ab = $3 + 0 }
     END { if (up == "") { print "mysqladmin did not answer"; exit }
-      printf "up %d h (restarted in the last 24 h: %s), connections now %d, the most since start %d of %d, refused or failed %d\n",
-        up / 3600, up < 86400 ? "YES" : "no", now, used, max, ab }'
+      printf "up %d h (started %s), connections now %d, the most since start %d of %d, refused or failed %d\n",
+        up / 3600, start, now, used, max, ab }'
   e=$(ls -t /var/lib/mysql/*.err /var/log/mysqld.log /var/log/mariadb/mariadb.log 2>/dev/null | head -1)
   if [ -n "$e" ]; then
     echo "error log $(du -h "$e" | cut -f1), errors and warnings by kind:"
