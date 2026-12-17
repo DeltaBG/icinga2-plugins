@@ -9,7 +9,9 @@ echo "OK - snapshot"
 echo "== uptime";   uptime; who -b
 echo "== cpu";      nproc
 echo "== memory";   free -m
-echo "== disk";     df -hP -x tmpfs -x devtmpfs; df -iP -x tmpfs -x devtmpfs | awk '$5+0 > 80'
+# not the read-only images (snap squashfs, a CD: always full, they read as a full disk) nor docker overlays (/ again, once a container)
+X="-x tmpfs -x devtmpfs -x squashfs -x iso9660 -x overlay"
+echo "== disk";     df -hP $X; df -iP $X | awk '$5+0 > 80'
 # The command line shows what a process is (which script), but may hold a password: mask the usual forms here, on
 # the host, so it never reaches Icinga (the same forms as the assistant's core/redact.py), then cut it.
 mask() {
