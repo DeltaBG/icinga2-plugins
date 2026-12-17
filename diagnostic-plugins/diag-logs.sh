@@ -22,17 +22,19 @@ mask() {
 }
 # short-iso lines of the journal (or dmesg -T) → one line a kind: "x<count>  <first> – <last>  unit: an example",
 # the times as "dd.mm HH:MM".
-# The kind is the unit and the message with every number and id as N, so the same error counts once.
+# The kind is the unit and the message with every e-mail as E and every number and id as N, so the same error counts
+# once.
 group() {
   out=$(awk -v skip="$2" '
-    /^-- / { next }
+    # a line of its own only: not the rest of an entry of many lines (the stack of a core dump)
+    !/^[0-9][0-9][0-9][0-9]-/ && !/^\[/ { next }
     { if (substr($0, 1, 1) == "[") { t = substr($0, 2, index($0, "]") - 2); m = substr($0, index($0, "]") + 2)
         split(t, a, " "); t = sprintf("%02d.%02d %s", a[3], (index("JanFebMarAprMayJunJulAugSepOctNovDec", a[2]) + 2) / 3, substr(a[4], 1, 5))
         u = "kernel" }
       else { t = substr($1, 9, 2) "." substr($1, 6, 2) " " substr($1, 12, 5); u = $3
         sub(/\[[0-9]+\]/, "", u); sub(/:$/, "", u); m = $0; sub(/^[^ ]+ [^ ]+ [^ ]+ */, "", m) }
       if (u == skip) next
-      k = m; gsub(/[0-9a-fA-F]*[0-9][0-9a-fA-F]*/, "N", k); k = u ": " k
+      k = m; gsub(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/, "E", k); gsub(/[0-9a-fA-F]*[0-9][0-9a-fA-F]*/, "N", k); k = u ": " k
       if (!(k in n)) { first[k] = t; example[k] = u ": " m }
       n[k]++; last[k] = t }
     END { for (k in n) printf "%d\t%s\t%s\t%s\n", n[k], first[k], last[k], example[k] }' |
@@ -45,7 +47,13 @@ if command -v journalctl >/dev/null; then
   echo "== errors by unit (count, first – last), without the kernel"
   $J -p err 2>/dev/null | group 20 kernel
   echo "== no space left on device, any level"
-  $J 2>/dev/null | grep -i 'no space left on device' | group 10
+  # the journal filters it itself (5 s for 3 million lines on jump19, grep 47 s); an old journalctl cannot (no -g,
+  # or built without pattern matching) and says so
+  if [ -z "$(journalctl -q -n 1 -g x 2>&1 >/dev/null)" ]; then
+    $J -g 'no space left on device' 2>/dev/null
+  else
+    $J 2>/dev/null | grep -i 'no space left on device'
+  fi | group 10
   echo "== units that failed or restarted"
   $J _PID=1 2>/dev/null | grep -E 'Failed with result|Scheduled restart job|Main process exited' |
     grep -vE '\.scope|session-|user@' | group 10
