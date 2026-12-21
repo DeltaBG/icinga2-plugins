@@ -4,7 +4,8 @@
 # seconds: apt-get update (apt writes a list only when it is whole, so a stop leaves the old one), yum/dnf makecache into
 # a cache of its own (a stopped dnf leaves a repo without metadata: the host's cache is not touched). Nothing is
 # installed. Always OK, a few KB.
-# Lines of packages: "S name installed -> new", S for a security update, "." for another.
+# Lines of packages: "S name installed -> new [source]", S for a security update, "." for another; the source package
+# only when it is another name.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 case "$#:$1" in 0:) refresh= ;; 1:--refresh) refresh=1 ;; *) echo "UNKNOWN - usage: $0 [--refresh]"; exit 3 ;; esac
 # yum reads its cache only as root, and only root sees every process's old libraries (CloudLinux: hidepid=2)
@@ -72,6 +73,15 @@ elif command -v rpm >/dev/null 2>&1; then
   fi
 else
   echo "UNKNOWN - neither apt nor rpm"; exit 3
+fi
+# the source package after the line when it is another name ("S cpp-11 ... -> ... gcc-11"): the CVE data goes by it
+if [ -s "$t/up" ]; then
+  # shellcheck disable=SC2046
+  if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Package} ${source:Package}\n' $(cut -d' ' -f2 "$t/up")
+  else rpm -q --qf '%{NAME} %{SOURCERPM}\n' $(cut -d' ' -f2 "$t/up") | sed 's/-[^-]*-[^-]*\.src\.rpm$//'
+  fi 2>/dev/null > "$t/src"
+  awk 'FILENAME == ARGV[1] { if ($2 != $1 && $2 ~ /^[a-zA-Z0-9]/) s[$1] = $2; next } { print $0 ($2 in s ? " " s[$2] : "") }' \
+    "$t/src" "$t/up" > "$t/up2" && mv "$t/up2" "$t/up"
 fi
 
 pending=$(wc -l < "$t/up" | tr -d ' ')
