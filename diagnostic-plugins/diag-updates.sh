@@ -44,6 +44,9 @@ elif command -v rpm >/dev/null 2>&1; then
   y=$(command -v dnf || command -v yum)
   cache=$(find /var/cache/dnf /var/cache/yum -name repomd.xml -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
   c=  # the cache to read: the host's, or the fresh one
+  # dnf keeps the repo keys it was told to trust (repo_gpgcheck: remi) in the cache: without them it asks, and gets a no
+  [ -z "$refresh" ] || [ ! -d /var/cache/dnf ] || { mkdir "$t/cache"
+    (cd /var/cache/dnf && find . -type d -name pubring -exec cp -a --parents {} "$t/cache" \;) 2>/dev/null; }
   if [ -n "$refresh" ] && fresh "$y" -q --setopt=cachedir="$t/cache" makecache; then
     c=--setopt=cachedir=$t/cache cache=$(date +%s)
   fi
