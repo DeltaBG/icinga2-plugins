@@ -37,14 +37,15 @@ echo "== requests from this server to its own 80/443"
   ss -Htnp state established '( dport = :80 or dport = :443 )' 2>/dev/null | sed 's/^/S /'; } | awk -v top=$TOP -v me="$me" '
   $1 == "P" { pid = $2; $1 = $2 = ""; sub(/^ +/, ""); cmd[pid] = substr($0, 1, 40); next }
   { ip = $5; port = ip; sub(/:[0-9]+$/, "", ip); sub(/.*:/, ":", port); gsub(/[][]/, "", ip); sub(/^::ffff:/, "", ip)
-    if (!index(me, " " ip " ")) next
     pid = "?"; if (match($0, /pid=[0-9]+/)) pid = substr($0, RSTART + 4, RLENGTH - 4)
     c = pid in cmd ? cmd[pid] : "pid " pid
+    if (!index(me, " " ip " ")) { if (c ~ /^(php-fpm: pool|lsphp)/) out[c " -> " port]++; next }
     # a proxy in front of the web server (Imunify360 WebShield, nginx, varnish, haproxy) passes on visitor
     # requests: its connections here are normal, not a site calling itself
     if (c ~ /im360|webshield|nginx|varnish|haproxy/) c = c " (proxy in front of the web server)"
     n[c " -> " port]++; all++ }
-  END { if (!all) print "none"; for (k in n) print n[k], k | "sort -rn | head -" top }'
+  END { if (!all) print "none"; for (k in n) print n[k], k | "sort -rn | head -" top; close("sort -rn | head -" top)
+        for (k in out) { if (!o++) print "php that waits for or talks to another server:"; print "  " out[k], k | "sort -k1,1rn | head -" top } }'
 
 for r in /tmp/lshttpd/.rtreport*; do
   [ -r "$r" ] || continue
@@ -60,7 +61,8 @@ echo "== php: processes of each pool of the limit, how long they have run, and i
 { grep -Hs -e '^\[' -e '^[[:space:]]*pm[[:space:]]*=' -e '^[[:space:]]*pm.max_children' -e '^[[:space:]]*pm.process_idle' \
     /opt/cpanel/ea-php*/root/etc/php-fpm.d/*.conf /etc/php/*/fpm/pool.d/*.conf /etc/php-fpm.d/*.conf \
     /etc/opt/remi/php*/php-fpm.d/*.conf | sed 's/^/C /'
-  ps -eo pid=,ppid=,etimes=,args= 2>/dev/null | sed 's/^ */P /'; } | awk '
+  grep -Hs '^RssAnon' /proc/[0-9]*/status | sed -E 's#^/proc/([0-9]+)/status:RssAnon:#M \1#'
+  ps -eo pid=,ppid=,etimes=,args= 2>/dev/null | sed 's/^ */P /'; } | awk -v ram="$(awk '/^MemTotal/ { print int($2 / 1024) }' /proc/meminfo)" '
   # the service to restart, from where the pool or its master is set up
   function service(f) {
     if (match(f, /ea-php[0-9]+/)) return substr(f, RSTART, RLENGTH) "-php-fpm"
@@ -73,15 +75,19 @@ echo "== php: processes of each pool of the limit, how long they have run, and i
               else if (l ~ /idle/) idle[key[f]] = v
               else mode[key[f]] = v
               next }
+  $1 == "M" { mem[$2] = $3 / 1024; next }  # its own memory, without what the processes share; not on old kernels
   $5 == "php-fpm:" && $6 == "master" { master[$2] = service($0); next }
-  $5 == "php-fpm:" && $6 == "pool" { c++; name[c] = $7; parent[c] = $3; age[c] = $4 + 0 }
+  $5 == "php-fpm:" && $6 == "pool" { c++; name[c] = $7; parent[c] = $3; age[c] = $4 + 0; own[c] = mem[$2] }
   END { # a master may come after its pool in ps (pid numbers wrap), so they meet only here
         for (i = 1; i <= c; i++) { k = name[i] " (" master[parent[i]] ")"; n[k]++; t = age[i]
+          mb[k] += own[i]; if (own[i] > big[k]) big[k] = own[i]
           if (!(k in old) || t > old[k]) old[k] = t; if (!(k in new) || t < new[k]) new[k] = t }
         for (k in n) printf "%d %d of %s fpm %s, running %d to %d s, pm %s%s\n", n[k], n[k],
                             (k in lim ? lim[k] : "?"), k, new[k], old[k],
                             (k in mode ? mode[k] : "?") (mode[k] == "ondemand" ? ", idle timeout " (k in idle ? idle[k] : "10s") : ""),
-                            (k in lim && n[k] >= lim[k] && mode[k] != "static" ? " (full)" : "") }' \
+                            (k in lim && n[k] >= lim[k] && mode[k] != "static" ? " (full)" : "") \
+                            (mb[k] ? sprintf(", memory %d MB, the biggest %d MB", mb[k], big[k]) \
+                              (k in lim ? sprintf(", at the limit about %d of the %d MB of the host", lim[k] * mb[k] / n[k], ram) : "") : "") }' \
   | sort -rn | head -$TOP | cut -d" " -f2-
 # LiteSpeed (lsphp) and Apache mod_fcgid/suexec (php74-cgi, php-cgi): no pools, processes of a user, that is of a
 # site, which live on between requests, so their age says little; how many each user has says which site is busy

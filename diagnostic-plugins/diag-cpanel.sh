@@ -3,7 +3,7 @@
 # Counts by kind with the first and last time, from cPanel's own logs: chkservd (failed checks and restarts of
 # services), the web server's error log (Apache or LiteSpeed, which on cPanel writes to Apache's error_log), its
 # restarts and core dumps, php-fpm pools at max_children, CloudLinux LVE faults and OOM kills by account,
-# Imunify360/ImunifyAV, exim and MySQL/MariaDB. Each part is skipped when the server does not have it.
+# Imunify360/ImunifyAV, exim and MySQL/MariaDB (locks, slow queries, MyISAM tables), who had the memory before a stop. Each part is skipped when the server does not have it.
 # The logs are big (1 GB a day): fixed patterns through grep, the rest of the work on the last few MB only, at idle
 # priority and with a timeout. cPanel users and site names leave the host, never addresses, IPs or paths in /home.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/cpanel/3rdparty/bin
@@ -55,6 +55,36 @@ tail -c 8000000 /var/log/chkservd.log 2>/dev/null | awk -v since="$SINCE" '
         if (disk !~ /status:ok/ && disk) { gsub(/ \.\.\. /, " ", disk); print "0\tdisks: " substr(disk, index(disk, "Disk check") + 15, 200) } }' |
   sort -rn | head -$((TOP + 2)) | cut -f2-
 
+# cPanel keeps the output of `top` every 5 minutes (dcpumon): who had the memory just before the host restarted.
+# A gap alone does not count, dcpumon stops at times by itself: the uptime after it must be shorter than the gap
+if [ -d /var/log/dcpumon ]; then
+  echo "== memory before the last restarts (cPanel's top every 5 minutes), and now"
+  find /var/log/dcpumon -name 'toplog.*' -mmin -1500 | sed -E 's/.*toplog\.([0-9]+).*/\1 &/' | sort -n |
+    awk -v since="$(date -d "$SINCE" +%s)" '$1 >= since { t[++n] = $1; f[n] = $2 }
+      function up(file, cmd, h, a) { cmd = "zcat -f " file; cmd | getline h; close(cmd)  # up 5 min, | up 1:42, | up 2 days, ...
+        if (h !~ / up /) return 1e9
+        sub(/.* up +/, "", h); split(h, a, /[ :,]+/); return h ~ /^[0-9]+ day/ ? 1e9 : h ~ /^[0-9]+ min/ ? a[1] * 60 : a[1] * 3600 + a[2] * 60 }
+      END { for (i = 2; i <= n; i++) if (up(f[i]) < t[i] - t[i - 1]) gap[++g] = i
+        for (k = g > 3 ? g - 2 : 1; k <= g; k++) { i = gap[k]; print "G", t[i - 1], t[i]
+          for (j = i > 3 ? i - 3 : 1; j < i; j++) print "S", t[j], f[j] }
+        if (n) { print "N"; print "S", t[n], f[n] } }' |
+    while read -r kind at file; do
+      case $kind in
+        G) echo "restarted between $(date -d "@$at" '+%m-%d %H:%M') and $(date -d "@$file" '+%H:%M'), before it:" ;;
+        N) echo "now:" ;;
+        S) zcat -f "$file" | awk -v at="$(date -d "@$at" '+%m-%d %H:%M')" '
+          function mb(x) { return x ~ /t$/ ? x * 1048576 : x ~ /g$/ ? x * 1024 : x ~ /m$/ ? x + 0 : x / 1024 }
+          /^top - / { if (n++) exit; sub(/.*load average: /, ""); sub(/,.*/, ""); load = $0; next }
+          / Mem *:/ { unit = $1 ~ /^K/ ? 1 / 1024 : $1 ~ /^G/ ? 1024 : 1; sub(/.*: */, ""); total = $1 * unit; free = $3 * unit; next }
+          / Swap *:/ { unit = $1 ~ /^K/ ? 1 / 1024 : $1 ~ /^G/ ? 1024 : 1; sub(/.*: */, ""); swap = $5 * unit; if (match($0, /[0-9.]+ avail/)) avail = substr($0, RSTART) * unit; next }
+          $NF ~ /^(php|lsphp)/ { php++; all += mb($6); if (mb($6) > big) big = mb($6) }
+          $2 == "mysql" { sql += mb($6) }
+          END { printf "  %s memory available %d of %d MB, free %d, swap used %d, load %s; php %d processes %d MB (the biggest %d), mysql %d MB\n",
+                  at, avail, total, free, swap, load, php, all, big, sql }' ;;
+      esac
+    done
+fi
+
 # the web server's error log and those rotated out of it in the last 24 hours, oldest first: cPanel rotates it at
 # 1 GB, a few times a day on a busy server (error_log.2026_12_15.01); the gzipped ones are older
 LOGS=$(find /etc/apache2/logs/ -maxdepth 1 -name 'error_log*' ! -name '*.gz' -mmin -1500 -printf '%T@ %p\n' | sort -n | cut -d' ' -f2)
@@ -65,7 +95,7 @@ if [ -d /usr/local/lsws ]; then
   # 2026-12-16 16:33:58.123 [ERROR] [3422598] [T0] [ip:port:HTTP2-1#APVH_site:443] message
   logs '^20[0-9-]{8} [0-9:.]+ \[(ERROR|WARN|CRIT)\]' | awk -v since="$SINCE" 'substr($0, 1, 16) >= since' |
     sed -E 's/^(.{16})[^[]*\[(ERROR|WARN|CRIT)\] \[[0-9]+\] \[T[0-9]+\] /\1\t\2 /; s/\[[^]#]*#APVH_([^]:]*)[^]]*\]/[\1]/g
-      s/APVH_//g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g
+      s/APVH_//g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g; s/^N-/0000-/
       s/\t.*bot detected for vhost.*DetectByWAF.*/\tWAF of litespeed blocked bots (all sites)/
       s/\tWARN Worker Pid: N, possible disk I\/O blocking.*/\tWARN Worker Pid: N, possible disk I\/O blocking (a line a second while it hangs: see below)/' |
     cut -c1-140 | kinds 10
@@ -94,7 +124,7 @@ else
   logs '^\[[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9 ][0-9] [0-9:.]+ [0-9]{4}\] \[[a-z_0-9]*:(error|crit|alert|emerg)\]' |
     awk -v since="$SINCE" "$MONTHS"'{ t = sprintf("%s-%s-%02d %s", substr($5, 1, 4), mon[$2], $3, substr($4, 1, 5))
       if (t >= since) { sub(/^\[[^]]*\] /, ""); print t "\t" $0 } }' |
-    sed -E 's/\[pid [^]]*\] //; s/\[client [^]]*\] //; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g
+    sed -E 's/\[pid [^]]*\] //; s/\[client [^]]*\] //; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g; s/^N-/0000-/
       s/\t.*ModSecurity: Access denied.*/\tModSecurity blocked requests (all rules)/' | cut -c1-140 | kinds 10
 fi
 echo "== core dumps"
@@ -112,6 +142,20 @@ for f in /opt/cpanel/ea-php*/root/usr/var/log/php-fpm/error.log /opt/alt/php*/va
   awk -v since="$SINCE" "$MONTHS"'/max_children/ { split(substr($1, 2), d, "-"); t = sprintf("%s-%s-%s %s", d[3], mon[d[2]], d[1], substr($2, 1, 5))
     if (t >= since && match($0, /\[pool [^]]*\].*setting \([0-9]+\)/)) { p = substr($0, RSTART + 6, RLENGTH - 6); sub(/\].*\(/, " (max ", p); print t "\t" p } }' | kinds |
   grep . || echo none
+
+# which script holds a process: php-fpm writes it only when request_slowlog_timeout is set for the pool
+echo "== php slow requests"
+S=$(grep -lsE '^[[:space:]]*request_slowlog_timeout[[:space:]]*=[[:space:]]*[1-9]' /opt/cpanel/ea-php*/root/etc/php-fpm.d/*.conf |
+  xargs -r sed -nE 's/^[[:space:]]*slowlog[[:space:]]*=[[:space:]]*//p' | sort -u)
+if [ -n "$S" ]; then
+  # [30-Dec-2026 08:24:01]  [pool x] pid 1 / script_filename = /home/x/index.php / [0x..] mysqli_query() /home/x/db.php:20
+  for f in $S; do [ -f "$f" ] && tail -c 1000000 "$f"; done | awk -v since="$SINCE" "$MONTHS"'
+    match($0, /\[pool [^]]*\] pid/) { split(substr($1, 2), d, "-"); t = sprintf("%s-%s-%s %s", d[3], mon[d[2]], d[1], substr($2, 1, 5))
+      p = substr($0, RSTART + 6, RLENGTH - 11); first = 1; next }
+    /^script_filename/ { s = $3; sub(/.*\//, "", s); next }
+    /^\[0x/ && first { first = 0; f = $3; sub(/.*\//, "", f); if (t >= since) print t "\tslow php of " p ": " s " in " $2 " " f }' | kinds |
+    grep . || echo none
+else echo "not recorded (request_slowlog_timeout is not set for any pool)"; fi
 
 if [ -f /etc/cloudlinux-release ]; then
   echo "== cloudlinux: accounts that hit their LVE limits (faults)"
@@ -165,10 +209,47 @@ if command -v mysqladmin >/dev/null 2>&1; then
   slow mysqladmin status variables extended-status | awk -F'|' -v start="$(date -d "-${up:-0} sec" '+%m-%d %H:%M')" '
     /^Uptime:/ { split($0, a, " "); up = a[2] }
     $2 ~ /^ max_connections / { max = $3 + 0 } $2 ~ /^ Max_used_connections / { used = $3 + 0 }
+    $2 ~ /^ Table_locks_waited / { tw = $3 + 0 } $2 ~ /^ Table_locks_immediate / { ti = $3 + 0 }
+    $2 ~ /^ Innodb_row_lock_waits / { rw = $3 + 0 } $2 ~ /^ Innodb_row_lock_time_max / { rm = $3 + 0 }
+    $2 ~ /^ Innodb_row_lock_current_waits / { rn = $3 + 0 }
     $2 ~ /^ Threads_connected / { now = $3 + 0 } $2 ~ /^ Aborted_connects / { ab = $3 + 0 }
     END { if (up == "") { print "mysqladmin did not answer"; exit }
       printf "up %d h (started %s), connections now %d, the most since start %d of %d, refused or failed %d\n",
-        up / 3600, start, now, used, max, ab }'
+        up / 3600, start, now, used, max, ab
+      printf "locks since start: a whole table waited for %d times of %d (%.1f%%), a row %d times, the longest %d ms, waiting now %d\n",
+        tw, tw + ti, tw + ti ? 100 * tw / (tw + ti) : 0, rw, rm, rn }'
+  echo "queries now, by user and state (not those that sleep):"
+  slow mysql -NBe "select user, command, ifnull(state, ''), count(*), max(time) from information_schema.processlist
+    where command not in ('Sleep', 'Daemon', 'Binlog Dump') and id <> connection_id() group by 1, 2, 3 order by 5 desc limit $TOP" |
+    awk -F'\t' '{ printf "  %d× %s: %s %s, up to %d s\n", $4, $1, $2, $3, $5 } END { if (!NR) print "  none" }'
+  slow mysql -NBe 'select @@datadir, @@slow_query_log, @@long_query_time, @@slow_query_log_file' > "$M"
+  IFS="$(printf '\t')" read -r data on long log < "$M"
+  # a MyISAM table locks whole for every write, and is marked as crashed after a hard stop
+  if [ -n "$data" ]; then
+    slow find -L "$data" -mindepth 2 -maxdepth 2 -name '*.MYI' ! -path '*/mysql/*' -printf '%h\n' | sed 's#.*/##' | sort | uniq -c | sort -rn |
+      awk -v top="$TOP" '{ all += $1; if (NR <= top) s = s (s ? ", " : "") $2 " " $1 }
+        END { print all ? "MyISAM tables: " all " in " NR " databases: " s (NR > top ? ", …" : "") : "MyISAM tables: none" }'
+    slow find -L "$data" -mindepth 2 -maxdepth 2 -name '*.MYD' ! -path '*/mysql/*' -mmin -1440 -printf '%s %h %f\n' | sort -rn | head -"$TOP" |
+      awk '{ sub(/.*\//, "", $2); sub(/\.MYD$/, "", $3); s = s (s ? ", " : "") $2 "." $3 " " int($1 / 1048576) " MB" }
+        END { if (s) print "  written in the last 24 hours, the biggest: " s }'
+  fi
+  # only the verb and the table of a query, never its values
+  if [ "$on" = 1 ]; then
+    echo "slow queries (over ${long%.*} s) by user, verb and table:"
+    case $log in /*) ;; *) log=$data$log ;; esac
+    slow tail -c 20000000 "$log" | cut -c1-600 | awk -v since="$(date -d "$SINCE" +%s)" '
+      /^# User@Host:/ { u = $3; sub(/\[.*/, "", u); next }
+      /^# Query_time:/ { q = $3; l = $5; next }
+      /^SET timestamp=/ { t = substr($2, 11) + 0; want = t >= since; next }
+      /^#|^use / || !want { next }
+      { want = 0; gsub(/\/\*[^*]*\*\//, ""); gsub(/`/, ""); v = toupper($1); sub(/[^A-Z].*/, "", v); x = ""
+        for (i = 1; i < NF; i++) if (toupper($i) ~ /^(FROM|INTO|UPDATE|TABLE)$/ && $(i + 1) ~ /^[A-Za-z0-9_.]+[;,]?$/) { x = " " $(i + 1); sub(/[;,]$/, "", x); break }
+        k = u ": " v x; n[k]++; if (!(k in f)) f[k] = t; e[k] = t; if (q > m[k]) m[k] = q; if (l > w[k]) w[k] = l }
+      END { for (k in n) printf "%d\t%s\t%s\t%s\t%d\t%d\n", n[k], f[k], e[k], k, m[k], w[k] }' | sort -rn | head -"$TOP" |
+      while IFS="$(printf '\t')" read -r n first last what longest lock; do
+        echo "$n× slow query of $what, up to $longest s$([ "$lock" -gt 0 ] && echo ", waited for a lock up to $lock s") ($(date -d "@$first" '+%m-%d %H:%M') – $(date -d "@$last" '+%m-%d %H:%M'))"
+      done | grep . || echo "  none"
+  elif [ -n "$data" ]; then echo "slow queries: not recorded (slow_query_log is off)"; fi
   e=$(ls -t /var/lib/mysql/*.err /var/log/mysqld.log /var/log/mariadb/mariadb.log 2>/dev/null | head -1)
   if [ -n "$e" ]; then
     echo "error log $(du -h "$e" | cut -f1), errors and warnings by kind$(tail -1 "$e" | grep -qE '^[0-9-]+T[0-9:.]+Z' && echo ' (times in UTC)'):"

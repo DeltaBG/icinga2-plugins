@@ -11,6 +11,26 @@ echo "== cpu";      nproc
 echo "== memory";   free -m
 # not the read-only images (snap squashfs, a CD: always full, they read as a full disk) nor docker overlays (/ again, once a container)
 X="-x tmpfs -x devtmpfs -x squashfs -x iso9660 -x overlay"
+# sysstat writes a sample every 10 minutes: the last ones before each stop, and now ("memory" is without the caches)
+echo "== memory and load: the last samples before each restart in the last 24 hours, and now (sar)"
+if command -v sadf >/dev/null 2>&1; then
+  for d in $(date -d '-24 hours' +%d) $(date +%d); do
+    for f in /var/log/sa/sa$d /var/log/sysstat/sa$d; do
+      [ -n "$(find "$f" -mtime -2 2>/dev/null)" ] && LC_ALL=C timeout 20 sadf -dT "$f" -- -r -q 2>/dev/null; done; done |
+    awk -F';' -v since="$(date -d '-24 hours' '+%Y-%m-%d %H:%M')" '
+      /^# / { for (i in col) delete col[i]; for (i = 1; i <= NF; i++) col[$i] = i; next }
+      { t = substr($3, 1, 16) } t < since { next }
+      /RESTART/ { if (!(t in stop)) { stop[t] = 1; if (!(t in seen)) { seen[t] = 1; at[++n] = t } } next }
+      !(t in seen) { seen[t] = 1; at[++n] = t }
+      "%memused" in col { mem[t] = $col["%memused"] "%" ("kbavail" in col ? ", available " int($col["kbavail"] / 1024) " MB" : "") }
+      "ldavg-1" in col { load[t] = $col["ldavg-1"] ("blocked" in col ? ", blocked on I/O " $col["blocked"] : "") }
+      function show(from, to, i) { for (i = from < 1 ? 1 : from; i <= to; i++) if (!(at[i] in stop))
+        print "  " substr(at[i], 6) " memory used " mem[at[i]] ", load " load[at[i]] }
+      END { # the two reports follow one another, so the times are put in order here
+        for (i = 2; i <= n; i++) { x = at[i]; for (j = i - 1; j && at[j] > x; j--) at[j + 1] = at[j]; at[j + 1] = x }
+        for (i = 1; i <= n; i++) if (at[i] in stop) { print "restart " substr(at[i], 6) ", before it:"; show(i - 3, i - 1) }
+        if (n) { print "now:"; show(n - 2, n) } else print "no samples" }' | tail -20
+else echo "no sysstat"; fi
 echo "== disk";     df -hP $X; df -iP $X | awk '$5+0 > 80'
 # The command line shows what a process is (which script), but may hold a password: mask the usual forms here, on
 # the host, so it never reaches Icinga (the same forms as the assistant's core/redact.py), then cut it.
