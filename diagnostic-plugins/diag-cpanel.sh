@@ -9,7 +9,6 @@
 PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/cpanel/3rdparty/bin
 # the logs and the tools are root's: run as root through sudo when /etc/sudoers.d/icinga allows this script
 [ "$(id -u)" = 0 ] || ! sudo -n -l "$0" >/dev/null 2>&1 || exec sudo -n "$0"
-[ -d /usr/local/cpanel ] || { echo "OK - not a cPanel server"; exit 0; }  # the check may be on every client host
 export LC_ALL=C
 TOP=6
 T=60  # seconds for one tool or one log
@@ -29,6 +28,103 @@ U=$(mktemp) || exit 3  # "uid name" of the users, for LVE ids and core dumps
 M=$(mktemp) || exit 3  # the errors in MySQL's log
 trap 'rm -f "$U" "$M" "$M.z"' EXIT
 awk -F: '{ print $3, $1 }' /etc/passwd > "$U"
+
+# a script of the host itself may be what restarts a service: those that root's cron runs, and the end of the log they write
+services() {
+  echo "== scripts in root's cron that restart or kill services"
+  cat /var/spool/cron/root /var/spool/cron/crontabs/root /etc/crontab /etc/cron.d/* 2>/dev/null | grep -v '^[[:space:]]*#' | grep -oE '/[^ ;|&>"]+' |
+    sort -u | grep -vE '^/(dev|proc|var|usr/local/cpanel|usr/share|opt/imunify360|etc/cron)' | head -100 | while read -r s; do
+    [ -f "$s" ] && [ "$(stat -c %s "$s")" -lt 100000 ] && grep -qI . "$s" || continue
+    w=$(grep -vE '^[[:space:]]*#' "$s" | grep -oiE '(restartsrv_|(restart|stop|kill|killall|pkill)[^;|&]{0,30})(mysql|mariadb|httpd|apache|php-fpm|lsphp|lsws|litespeed|nginx)[a-z_]*' | sort -u | head -4 | paste -sd, - | sed 's/,/, /g')
+    [ -n "$w" ] || continue
+    echo "$s: $w"
+    for l in $(grep -oE '[A-Za-z0-9_.-]+\.log' "$s" | sort -u | head -2); do
+      [ -f "/var/log/$l" ] && { echo "  /var/log/$l, written $(date -r "/var/log/$l" '+%m-%d %H:%M'), its end:"; tail -n 6 "/var/log/$l" | cut -c1-140 | sed 's/^/    /'; }; done
+  done | grep . || echo "none"
+}
+
+mysql_part() {
+if command -v mysqladmin >/dev/null 2>&1; then
+  echo "== mysql"
+  # when it started, so a restart can be set against the rest by its time
+  up=$(slow mysqladmin status 2>/dev/null | awk '{ print $2 }')
+  slow mysqladmin status variables extended-status | awk -F'|' -v start="$(date -d "-${up:-0} sec" '+%m-%d %H:%M')" '
+    /^Uptime:/ { split($0, a, " "); up = a[2] }
+    $2 ~ /^ max_connections / { max = $3 + 0 } $2 ~ /^ Max_used_connections / { used = $3 + 0 }
+    $2 ~ /^ Table_locks_waited / { tw = $3 + 0 } $2 ~ /^ Table_locks_immediate / { ti = $3 + 0 }
+    $2 ~ /^ Innodb_row_lock_waits / { rw = $3 + 0 } $2 ~ /^ Innodb_row_lock_time_max / { rm = $3 + 0 }
+    $2 ~ /^ Innodb_row_lock_current_waits / { rn = $3 + 0 }
+    $2 ~ /^ Threads_connected / { now = $3 + 0 } $2 ~ /^ Aborted_connects / { ab = $3 + 0 }
+    END { if (up == "") { print "mysqladmin did not answer"; exit }
+      printf "up %d h (started %s), connections now %d, the most since start %d of %d, refused or failed %d\n",
+        up / 3600, start, now, used, max, ab
+      printf "locks since start: a whole table waited for %d times of %d (%.1f%%), a row %d times, the longest %d ms, waiting now %d\n",
+        tw, tw + ti, tw + ti ? 100 * tw / (tw + ti) : 0, rw, rm, rn }'
+  echo "queries now, by user and state (not those that sleep):"
+  slow mysql -NBe "select user, command, ifnull(state, ''), count(*), max(time) from information_schema.processlist
+    where command not in ('Sleep', 'Daemon', 'Binlog Dump') and id <> connection_id() group by 1, 2, 3 order by 5 desc limit $TOP" |
+    awk -F'\t' '{ printf "  %d× %s: %s %s, up to %d s\n", $4, $1, $2, $3, $5 } END { if (!NR) print "  none" }'
+  slow mysql -NBe 'select @@datadir, @@slow_query_log, @@long_query_time, @@slow_query_log_file, @@log_error' > "$M"
+  IFS="$(printf '\t')" read -r data on long log err < "$M"
+  # a MyISAM table locks whole for every write, and is marked as crashed after a hard stop
+  if [ -n "$data" ]; then
+    slow find -L "$data" -mindepth 2 -maxdepth 2 -name '*.MYI' ! -path '*/mysql/*' -printf '%h\n' | sed 's#.*/##' | sort | uniq -c | sort -rn |
+      awk -v top="$TOP" '{ all += $1; if (NR <= top) s = s (s ? ", " : "") $2 " " $1 }
+        END { print all ? "MyISAM tables: " all " in " NR " databases: " s (NR > top ? ", …" : "") : "MyISAM tables: none" }'
+    slow find -L "$data" -mindepth 2 -maxdepth 2 -name '*.MYD' ! -path '*/mysql/*' -mmin -1440 -printf '%s %h %f\n' | sort -rn | head -"$TOP" |
+      awk '{ sub(/.*\//, "", $2); sub(/\.MYD$/, "", $3); s = s (s ? ", " : "") $2 "." $3 " " int($1 / 1048576) " MB" }
+        END { if (s) print "  written in the last 24 hours, the biggest: " s }'
+  fi
+  # only the verb and the table of a query, never its values
+  if [ "$on" = 1 ]; then
+    case $log in /*) ;; *) log=$data$log ;; esac
+    rows=$(slow tail -c 20000000 "$log" | cut -c1-600 | awk -v since="$(date -d "$SINCE" +%s)" '
+      /^# User@Host:/ { u = $3; sub(/\[.*/, "", u); next }
+      /^# Query_time:/ { q = $3; l = $5; if (t >= since) { all++; if (q < 0.1) fast++ } next }
+      /^SET timestamp=/ { t = substr($2, 11) + 0; want = t >= since; next }
+      /^#|^use / || !want { next }
+      { want = 0; gsub(/\/\*[^*]*\*\//, ""); gsub(/`/, ""); v = toupper($1); sub(/[^A-Z].*/, "", v); x = ""
+        for (i = 1; i < NF; i++) if (toupper($i) ~ /^(FROM|INTO|UPDATE|TABLE)$/ && $(i + 1) ~ /^[A-Za-z0-9_.]+[;,]?$/) { x = " " $(i + 1); sub(/[;,]$/, "", x); break }
+        k = u ": " v x; n[k]++; if (!(k in f)) f[k] = t; e[k] = t; if (q > m[k]) m[k] = q; if (l > w[k]) w[k] = l }
+      END { if (fast * 2 > all) printf "%d of the %d queries in the slow log took under 0.1 s: they are NOT slow. They are written and counted in Slow_queries only because log_queries_not_using_indexes is on, so its alarms do not mean slow queries\n", fast, all > "/dev/stderr"
+        for (k in n) printf "%d\t%s\t%s\t%s\t%d\t%d\n", n[k], f[k], e[k], k, m[k], w[k] }' 2> "$M.z" | sort -rn | head -"$TOP" |
+      while IFS="$(printf '\t')" read -r n first last what longest lock; do
+        echo "$n× $([ -s "$M.z" ] && echo 'fast query without an index, of' || echo 'slow query of') $what, up to $longest s$([ "$lock" -gt 0 ] && echo ", waited for a lock up to $lock s") ($(date -d "@$first" '+%m-%d %H:%M') – $(date -d "@$last" '+%m-%d %H:%M'))"
+      done)
+    if [ -s "$M.z" ]; then cat "$M.z"; echo "by user, verb and table:"
+    else echo "slow queries (over ${long%.*} s) by user, verb and table:"; fi
+    echo "${rows:-  none}"
+  elif [ -n "$data" ]; then echo "slow queries: not recorded (slow_query_log is off)"; fi
+  case $err in /*) ;; ?*) err=$data/$err ;; esac
+  e=$err; [ -f "$e" ] || e=$(ls -t /var/lib/mysql/*.err /var/log/mysqld.log /var/log/mariadb/mariadb.log 2>/dev/null | head -1)
+  if [ -n "$e" ]; then
+    # asked to stop (a person, a script, an update) or gone without it (killed, crashed, the host stopped)
+    # "261230  7:04:01 [ERROR] mysqld got signal": the date of a crash is written the old way
+    tail -c 20000000 "$e" | sed -E 's/^([0-9]{2})([0-9]{2})([0-9]{2}) +([0-9]+:)/20\1-\2-\3 \4/' > "$M.z"
+    grep -aE 'Normal shutdown|Received SHUTDOWN|Shutdown complete|ready for connections' "$M.z" | grep -av 'X Plugin' | awk -v since="$SINCE" '
+      { split($2, h, ":"); t = $1 ~ /T/ ? substr($1, 1, 10) " " substr($1, 12, 5) : sprintf("%s %02d:%s", $1, h[1], h[2]) }
+      /[Ss]hutdown|SHUTDOWN/ { asked = 1; next }
+      { if (t >= since) print t "\t" (asked ? "MySQL restarted by an order (normal shutdown)" : "MySQL started without a normal shutdown before it (killed, crashed or the host stopped)"); asked = 0 }' | kinds
+    echo "error log $(du -h "$e" | cut -f1), errors and warnings by kind$(tail -1 "$e" | grep -qE '^[0-9-]+T[0-9:.]+Z' && echo ' (times in UTC)'):"
+    # 2026-12-16  0:48:26 1436872 [ERROR] mariadbd: The table '(temporary)' is full
+    # MySQL 8: 2026-12-16T00:48:26.123456Z 11 [ERROR] [MY-013132] [Server] ...
+    # a table keeps its name ('./db/table': which one is crashed), anything else in quotes (users, hosts) does not
+    awk -v since="$SINCE" '$3 ~ /^\[(ERROR|Warning)\]$/ || $4 ~ /^\[(ERROR|Warning)\]$/ {
+        split($2, h, ":"); t = $1 ~ /T/ ? substr($1, 1, 10) " " substr($1, 12, 5) : sprintf("%s %02d:%s", $1, h[1], h[2])
+        if (t < since) next
+        sub(/^[^[]*/, ""); print t "\t" $0 }' "$M.z" |
+      sed -E "s#'\./([^/']+)/([^']+)'#\1.\2#g; s/'[^']*'/Q/g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g; s/^N-/0000-/; s/connection N to db: Q user: Q host: Q/connection/" > "$M"
+    # the crashed tables on one line: a crashed database has dozens
+    awk -F'\t' '/marked as crashed/ { all++; if (!f) f = $1; l = $1; if (/repair failed/) failed++
+        x = $2; sub(/.*[Tt]able /, "", x); sub(/ .*/, "", x); if (!n[x]++) name[++k] = x }
+      END { if (!k) exit
+        printf "%d× [ERROR] tables marked as crashed (%s – %s), %d tables%s: ", all, substr(f, 6), substr(l, 6), k, (failed ? ", automatic repair failed " failed " times" : "")
+        for (i = 1; i <= k && i <= 20; i++) printf "%s%s ×%d", (i > 1 ? ", " : ""), name[i], n[name[i]]
+        print (k > 20 ? ", …" : "") }' "$M"
+    grep -v 'marked as crashed' "$M" | cut -c1-160 | kinds
+  fi
+fi
+}
 
 main() {
 echo "OK - cpanel snapshot, the last 24 hours (since $SINCE)"
@@ -231,81 +327,17 @@ if command -v exim >/dev/null 2>&1; then
       for (k in defers) print "over the max defers and failures (24 h): " k " " defers[k] }' /etc/userdomains -
 fi
 
-if command -v mysqladmin >/dev/null 2>&1; then
-  echo "== mysql"
-  # when it started, so a restart can be set against the rest by its time
-  up=$(slow mysqladmin status 2>/dev/null | awk '{ print $2 }')
-  slow mysqladmin status variables extended-status | awk -F'|' -v start="$(date -d "-${up:-0} sec" '+%m-%d %H:%M')" '
-    /^Uptime:/ { split($0, a, " "); up = a[2] }
-    $2 ~ /^ max_connections / { max = $3 + 0 } $2 ~ /^ Max_used_connections / { used = $3 + 0 }
-    $2 ~ /^ Table_locks_waited / { tw = $3 + 0 } $2 ~ /^ Table_locks_immediate / { ti = $3 + 0 }
-    $2 ~ /^ Innodb_row_lock_waits / { rw = $3 + 0 } $2 ~ /^ Innodb_row_lock_time_max / { rm = $3 + 0 }
-    $2 ~ /^ Innodb_row_lock_current_waits / { rn = $3 + 0 }
-    $2 ~ /^ Threads_connected / { now = $3 + 0 } $2 ~ /^ Aborted_connects / { ab = $3 + 0 }
-    END { if (up == "") { print "mysqladmin did not answer"; exit }
-      printf "up %d h (started %s), connections now %d, the most since start %d of %d, refused or failed %d\n",
-        up / 3600, start, now, used, max, ab
-      printf "locks since start: a whole table waited for %d times of %d (%.1f%%), a row %d times, the longest %d ms, waiting now %d\n",
-        tw, tw + ti, tw + ti ? 100 * tw / (tw + ti) : 0, rw, rm, rn }'
-  echo "queries now, by user and state (not those that sleep):"
-  slow mysql -NBe "select user, command, ifnull(state, ''), count(*), max(time) from information_schema.processlist
-    where command not in ('Sleep', 'Daemon', 'Binlog Dump') and id <> connection_id() group by 1, 2, 3 order by 5 desc limit $TOP" |
-    awk -F'\t' '{ printf "  %d× %s: %s %s, up to %d s\n", $4, $1, $2, $3, $5 } END { if (!NR) print "  none" }'
-  slow mysql -NBe 'select @@datadir, @@slow_query_log, @@long_query_time, @@slow_query_log_file' > "$M"
-  IFS="$(printf '\t')" read -r data on long log < "$M"
-  # a MyISAM table locks whole for every write, and is marked as crashed after a hard stop
-  if [ -n "$data" ]; then
-    slow find -L "$data" -mindepth 2 -maxdepth 2 -name '*.MYI' ! -path '*/mysql/*' -printf '%h\n' | sed 's#.*/##' | sort | uniq -c | sort -rn |
-      awk -v top="$TOP" '{ all += $1; if (NR <= top) s = s (s ? ", " : "") $2 " " $1 }
-        END { print all ? "MyISAM tables: " all " in " NR " databases: " s (NR > top ? ", …" : "") : "MyISAM tables: none" }'
-    slow find -L "$data" -mindepth 2 -maxdepth 2 -name '*.MYD' ! -path '*/mysql/*' -mmin -1440 -printf '%s %h %f\n' | sort -rn | head -"$TOP" |
-      awk '{ sub(/.*\//, "", $2); sub(/\.MYD$/, "", $3); s = s (s ? ", " : "") $2 "." $3 " " int($1 / 1048576) " MB" }
-        END { if (s) print "  written in the last 24 hours, the biggest: " s }'
-  fi
-  # only the verb and the table of a query, never its values
-  if [ "$on" = 1 ]; then
-    echo "slow queries (over ${long%.*} s) by user, verb and table:"
-    case $log in /*) ;; *) log=$data$log ;; esac
-    slow tail -c 20000000 "$log" | cut -c1-600 | awk -v since="$(date -d "$SINCE" +%s)" '
-      /^# User@Host:/ { u = $3; sub(/\[.*/, "", u); next }
-      /^# Query_time:/ { q = $3; l = $5; next }
-      /^SET timestamp=/ { t = substr($2, 11) + 0; want = t >= since; next }
-      /^#|^use / || !want { next }
-      { want = 0; gsub(/\/\*[^*]*\*\//, ""); gsub(/`/, ""); v = toupper($1); sub(/[^A-Z].*/, "", v); x = ""
-        for (i = 1; i < NF; i++) if (toupper($i) ~ /^(FROM|INTO|UPDATE|TABLE)$/ && $(i + 1) ~ /^[A-Za-z0-9_.]+[;,]?$/) { x = " " $(i + 1); sub(/[;,]$/, "", x); break }
-        k = u ": " v x; n[k]++; if (!(k in f)) f[k] = t; e[k] = t; if (q > m[k]) m[k] = q; if (l > w[k]) w[k] = l }
-      END { for (k in n) printf "%d\t%s\t%s\t%s\t%d\t%d\n", n[k], f[k], e[k], k, m[k], w[k] }' | sort -rn | head -"$TOP" |
-      while IFS="$(printf '\t')" read -r n first last what longest lock; do
-        echo "$n× slow query of $what, up to $longest s$([ "$lock" -gt 0 ] && echo ", waited for a lock up to $lock s") ($(date -d "@$first" '+%m-%d %H:%M') – $(date -d "@$last" '+%m-%d %H:%M'))"
-      done | grep . || echo "  none"
-  elif [ -n "$data" ]; then echo "slow queries: not recorded (slow_query_log is off)"; fi
-  e=$(ls -t /var/lib/mysql/*.err /var/log/mysqld.log /var/log/mariadb/mariadb.log 2>/dev/null | head -1)
-  if [ -n "$e" ]; then
-    echo "error log $(du -h "$e" | cut -f1), errors and warnings by kind$(tail -1 "$e" | grep -qE '^[0-9-]+T[0-9:.]+Z' && echo ' (times in UTC)'):"
-    # 2026-12-16  0:48:26 1436872 [ERROR] mariadbd: The table '(temporary)' is full
-    # MySQL 8: 2026-12-16T00:48:26.123456Z 11 [ERROR] [MY-013132] [Server] ...
-    # a table keeps its name ('./db/table': which one is crashed), anything else in quotes (users, hosts) does not
-    tail -c 20000000 "$e" | awk -v since="$SINCE" '$3 ~ /^\[(ERROR|Warning)\]$/ || $4 ~ /^\[(ERROR|Warning)\]$/ {
-        split($2, h, ":"); t = $1 ~ /T/ ? substr($1, 1, 10) " " substr($1, 12, 5) : sprintf("%s %02d:%s", $1, h[1], h[2])
-        if (t < since) next
-        sub(/^[^[]*/, ""); print t "\t" $0 }' |
-      sed -E "s#'\./([^/']+)/([^']+)'#\1.\2#g; s/'[^']*'/Q/g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g; s/^N-/0000-/; s/connection N to db: Q user: Q host: Q/connection/" > "$M"
-    # the crashed tables on one line: a crashed database has dozens
-    awk -F'\t' '/marked as crashed/ { all++; if (!f) f = $1; l = $1; if (/repair failed/) failed++
-        x = $2; sub(/.*[Tt]able /, "", x); sub(/ .*/, "", x); if (!n[x]++) name[++k] = x }
-      END { if (!k) exit
-        printf "%d× [ERROR] tables marked as crashed (%s – %s), %d tables%s: ", all, substr(f, 6), substr(l, 6), k, (failed ? ", automatic repair failed " failed " times" : "")
-        for (i = 1; i <= k && i <= 20; i++) printf "%s%s ×%d", (i > 1 ? ", " : ""), name[i], n[name[i]]
-        print (k > 20 ? ", …" : "") }' "$M"
-    grep -v 'marked as crashed' "$M" | cut -c1-160 | kinds
-  fi
-fi
+services
+mysql_part
 
 echo "== cphulk: logins blocked"
 tail -c 2000000 /usr/local/cpanel/logs/cphulkd.log 2>/dev/null | awk -v since="$SINCE" '
   /Login Blocked/ && substr($0, 2, 16) >= since && match($0, /\[Service\]=\[[^]]*\]/) { n[substr($0, RSTART + 11, RLENGTH - 12)]++; all++ }
   END { for (s in n) r = r (r ? ", " : "") s " " n[s]; print all ? all " (" r ")" : "none" }'
 }
+
+# the check may be on every client host: MySQL and the cron scripts are worth reading without cPanel too
+if [ ! -d /usr/local/cpanel ]; then main() { echo "OK - not a cPanel server: only its MySQL and cron scripts, the last 24 hours (since $SINCE)"; services; mysql_part; }; fi
 
 # nothing that points at a person or a client leaves the host: addresses, IPs, files in the accounts
 main 2>/dev/null | sed -E 's/[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}/EMAIL/g

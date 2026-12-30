@@ -99,6 +99,22 @@ ps -eo user:32=,etimes=,comm= 2>/dev/null | awk '$3 == "lsphp" || $3 ~ /^php[0-9
 tail -qn 300 /opt/cpanel/ea-php*/root/usr/var/log/php-fpm/error.log /var/log/php*-fpm.log /var/log/php-fpm/error.log \
   /var/opt/remi/php*/log/php-fpm/error.log 2>/dev/null | grep 'max_children' | tail -3 | cut -c1-160
 
+# A check that gets no answer may still have reached the site: then it is not the network. The web server writes such a
+# request with an empty answer (Apache, LiteSpeed) or 499 (nginx). The ends of the logs written in the last hour.
+echo "== requests of the monitoring (check_http) and of the assistant that reached the sites here, the last hour"
+files=$(logs -mmin -60 | sort -u); count=$(echo "$files" | grep -c .); per=$((60000000 / (count + 1))); [ "$per" -gt 5000000 ] && per=5000000
+hours="$(date -d '-1 hour' '+%d/%b/%Y:%H') $(date '+%d/%b/%Y:%H')"
+for f in $files; do
+  site=$(basename "$f" | sed -E 's/(-ssl_log|[._-]?access[._]log)$//; s/^$/main/')
+  tail -c "$per" "$f" | grep -aE '"GET .*(check_http|incident-assistant)' | sed "s|^|$site |"
+done | awk -v hours="$hours" -v from="$(date -d '-1 hour' +%H:%M:%S)" -v old="$(date -d '-1 hour' +%d/%b/%Y:%H)" '
+  { i = index($0, "["); t = substr($0, i + 13, 8); h = substr($0, i + 1, 14); if (!index(hours, h) || (h == old && t < from)) next
+    split($0, q, "\""); split(q[3], st, " "); s = $1; n[s]++; last[s] = t
+    if (st[1] == 499 || (st[1] == 200 && (st[2] == 0 || st[2] == "-"))) { e[s]++; when[s] = when[s] (when[s] ? ", " : "") t } }
+  END { for (s in n) printf "%d\t%s: %d requests arrived, the last %s%s\n", e[s], s, n[s], last[s],
+          (e[s] ? "; " e[s] " of them arrived but got no answer before the check gave up: the site was slow, not the network (" substr(when[s], 1, 100) ")" : "") }' |
+  sort -t "$(printf '\t')" -k1,1nr -k2,2 | head -12 | cut -f2- | grep . || echo "none in the logs"
+
 # The last 24 hours of the logs in which most was written: when the traffic changed, so that a flood which is over
 # still shows. A log may be gigabytes, so it is not read: its lines are in order of time, so the place of every 10
 # minutes is searched for (a few KB a step), and 32 KB of each 10 minutes give the length of a line and the addresses.
