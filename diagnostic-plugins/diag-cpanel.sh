@@ -55,7 +55,7 @@ if command -v mysqladmin >/dev/null 2>&1; then
     $2 ~ /^ Innodb_row_lock_waits / { rw = $3 + 0 } $2 ~ /^ Innodb_row_lock_time_max / { rm = $3 + 0 }
     $2 ~ /^ Innodb_row_lock_current_waits / { rn = $3 + 0 }
     $2 ~ /^ Threads_connected / { now = $3 + 0 } $2 ~ /^ Aborted_connects / { ab = $3 + 0 }
-    END { if (up == "") { print "mysqladmin did not answer"; exit }
+    END { if (up == "") { print "not read: mysqladmin could not log in or got no answer (this alone does not mean that MySQL is down)"; exit }
       printf "up %d h (started %s), connections now %d, the most since start %d of %d, refused or failed %d\n",
         up / 3600, start, now, used, max, ab
       printf "locks since start: a whole table waited for %d times of %d (%.1f%%), a row %d times, the longest %d ms, waiting now %d\n",
@@ -337,7 +337,11 @@ tail -c 2000000 /usr/local/cpanel/logs/cphulkd.log 2>/dev/null | awk -v since="$
 }
 
 # the check may be on every client host: MySQL and the cron scripts are worth reading without cPanel too
-if [ ! -d /usr/local/cpanel ]; then main() { echo "OK - not a cPanel server: only its MySQL and cron scripts, the last 24 hours (since $SINCE)"; services; mysql_part; }; fi
+if [ ! -d /usr/local/cpanel ]; then
+  # without root nothing of it can be read, and "none" would be a lie
+  [ "$(id -u)" = 0 ] || { echo "OK - not a cPanel server"; exit 0; }
+  main() { echo "OK - not a cPanel server: only its MySQL and cron scripts, the last 24 hours (since $SINCE)"; services; mysql_part; }
+fi
 
 # nothing that points at a person or a client leaves the host: addresses, IPs, files in the accounts
 main 2>/dev/null | sed -E 's/[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}/EMAIL/g
