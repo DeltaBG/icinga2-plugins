@@ -33,7 +33,7 @@ awk -F: '{ print $3, $1 }' /etc/passwd > "$U"
 services() {
   echo "== scripts in root's cron that restart or kill services"
   cat /var/spool/cron/root /var/spool/cron/crontabs/root /etc/crontab /etc/cron.d/* 2>/dev/null | grep -v '^[[:space:]]*#' | grep -oE '/[^ ;|&>"]+' |
-    sort -u | grep -vE '^/(dev|proc|var|usr/local/cpanel|usr/share|opt/imunify360|etc/cron)' | head -100 | while read -r s; do
+    sort -u | grep -vE '^/(dev|proc|var|usr/local/cpanel|usr/share|opt/imunify360|etc/(cron|logrotate))' | head -100 | while read -r s; do
     [ -f "$s" ] && [ "$(stat -c %s "$s")" -lt 100000 ] && grep -qI . "$s" || continue
     w=$(grep -vE '^[[:space:]]*#' "$s" | grep -oiE '(restartsrv_|(restart|stop|kill|killall|pkill)[^;|&]{0,30})(mysql|mariadb|httpd|apache|php-fpm|lsphp|lsws|litespeed|nginx)[a-z_]*' | sort -u | head -4 | paste -sd, - | sed 's/,/, /g')
     [ -n "$w" ] || continue
