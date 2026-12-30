@@ -10,7 +10,7 @@ import argparse
 import math
 import sys
 import time
-from collections import defaultdict, namedtuple
+from collections import Counter, namedtuple
 
 
 Run = namedtuple("Run", "stamp name status incomplete_line")
@@ -21,10 +21,10 @@ def format_time(stamp):
 
 
 def check(args):
-    """Evaluate recent runs per job and successful-backup age globally."""
-    jobs = defaultdict(dict)
-    last_seen = defaultdict(int)
-    ordering = defaultdict(dict)
+    """Evaluate the latest N account runs across all jobs."""
+    records = {}
+    ordering = {}
+    last_seen = 0
     now = int(time.time())
     # Validate all retained records before evaluating job states.
     with open(args.log, 'rb') as stream:
@@ -81,74 +81,75 @@ def check(args):
             if issues:
                 raise ValueError('{}: {}'.format(context, ', '.join(issues)))
             record = Run(stamp, name, status, number if incomplete else None)
-            if log_id in jobs[job_id]:
-                if jobs[job_id][log_id] != record:
+            key = (job_id, log_id)
+            if key in records:
+                if records[key] != record:
                     raise ValueError('{}: log ID {!r} conflicts with line {}'.format(
-                        context, log_id[:64], ordering[job_id][log_id][1]))
+                        context, log_id[:64], ordering[key][1]))
                 continue
-            order = stamp or last_seen[job_id]
-            last_seen[job_id] = max(last_seen[job_id], order)
-            jobs[job_id][log_id] = record
-            ordering[job_id][log_id] = (order, number)
-    if not jobs:
+            # Preserve append order for legacy 104 rows with no timestamp.
+            last_seen = max(last_seen, stamp)
+            records[key] = record
+            ordering[key] = (stamp or last_seen, number)
+    if not records:
         return 0, 'No backup runs recorded in log({}), make sure JetBackup hook and backups are configured. If this is a new host, wait for the first backup to complete and the hook to export results.'.format(args.log)
 
+    keys = sorted(records, key=ordering.get, reverse=True)[:args.count]
+    runs = [records[key] for key in keys]
+    counts = Counter(run.status for run in runs)
+    collecting = len(runs) < args.count
     level = 0
-    details = []
-    successful = []
-    for job_id, executions in sorted(jobs.items()):
-        ids = sorted(executions, key=ordering[job_id].get, reverse=True)
-        runs = [executions[key] for key in ids[:args.count]]
-        history = executions.values()
-        weekly_runs = sum(not r.incomplete_line and now - 7 * 86400 <= r.stamp <= now for r in history)
-        successful.extend(r.stamp for r in history if r.status == 100)
-        statuses = [r.status for r in runs]
-        completed, warned = statuses.count(100), statuses.count(101)
-        failed, aborted, unfinished = (statuses.count(code) for code in (102, 103, 104))
-        details.append('{}: {} successful, {} failed, {} aborted, {} never finished, '
-                       '{} with warnings in last {} runs checked'.format(
-                           runs[0].name, completed, failed, aborted, unfinished, warned, len(runs)))
-        if len(runs) < args.count:
-            details.append('collecting backup history ({}/{} runs recorded)'.format(len(runs), args.count))
-        elif not completed:
-            # With no successes, any failure takes precedence over warnings.
-            if failed or aborted or unfinished:
-                level = 2
-            elif not args.ignore_warnings:
-                level = max(level, 1)
-        missing = [r for r in runs if r.incomplete_line]
-        if missing:
-            note = 'status 104 missing start, end and log ID in {} at line(s) {}'.format(
-                args.log, ', '.join(str(r.incomplete_line) for r in missing))
-            if missing[0].stamp:
-                note += ', hook observed ' + format_time(missing[0].stamp)
-            details.append(note)
-        details.append('{} finished runs recorded in last 7 days'.format(weekly_runs))
-        last_finished = max((r.stamp for r in history if not r.incomplete_line), default=0)
-        if last_finished and (len(runs) < args.count or missing):
-            details.append('last finished backup ' + format_time(last_finished))
-
-    # One successful account job satisfies the global age requirement.
-    # Ignoring warnings never makes a partial backup count as successful.
-    if successful:
-        latest_success = max(successful)
-        age_seconds = max(0, now - latest_success)
-        completed_at = format_time(latest_success)
-        details.append('latest successful backup {}'.format(completed_at))
-        if age_seconds > args.max_age * 86400:
+    if not collecting and not counts[100]:
+        if not counts[101]:
             level = 2
-            details.append('exceeds maximum age of {:g} days'.format(args.max_age))
-    else:
-        details.append('no successful account backup recorded')
-    return level, '; '.join(details)
+        else:
+            level = 1
+
+    # A partial result proves activity, but is never a full success.
+    history = records.values()
+    latest = max((r.stamp for r in history if r.status in (100, 101)), default=0)
+    success = max((r.stamp for r in history if r.status == 100), default=0)
+    finished = max((r.stamp for r in history if r.status != 104), default=0)
+    # Allow new jobs without a usable result to collect history for at most max-age.
+    baseline = latest or min((r.stamp for r in history if r.stamp), default=0)
+    stale = baseline and now - baseline > args.max_age * 86400
+    if stale:
+        level = 2
+
+    title = ('Collecting backup history ({}/{} runs recorded)'.format(len(runs), args.count)
+             if collecting else 'Last {} {}'.format(len(runs), 'backup' if len(runs) == 1 else 'backups'))
+    summary = '{}: {} successful, {} partial, {} failed'.format(
+        title, counts[100], counts[101], counts[102] + counts[103] + counts[104])
+    if stale:
+        summary = 'No successful or partial backup in {:g} days. {}'.format(args.max_age, summary)
+    lines = [summary]
+    labels = ('successful', 'partial', 'failed', 'aborted', 'never finished')
+    for name in sorted({run.name for run in runs}, key=str.casefold):
+        totals = Counter(run.status for run in runs if run.name == name)
+        outcomes = ['{} {}'.format(totals[code], label)
+                    for code, label in enumerate(labels, 100) if totals[code]]
+        lines.append('{}: {}'.format(name, ', '.join(outcomes)))
+    missing = [r for r in runs if r.incomplete_line]
+    if missing:
+        note = 'Status 104 missing start, end and log ID in {} at line(s) {}'.format(
+            args.log, ', '.join(str(r.incomplete_line) for r in missing))
+        if missing[0].stamp:
+            note += ', hook observed ' + format_time(missing[0].stamp)
+        lines.append(note)
+    lines.append('Last finished backup: ' + (format_time(finished) if finished else 'None recorded'))
+    lines.append('Last fully successful backup: ' + (format_time(success) if success else 'None recorded'))
+    if args.ignore_warnings and level == 1:
+        level = 0
+        lines.append('Warnings ignored')
+    return level, '\n'.join(lines)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Read JetBackup monitoring hook results without privileges.')
     parser.add_argument('-l', '--log', default='/var/log/jetbackup-monitor/results.log')
-    parser.add_argument('-n', '--count', type=int, default=3, help='Require N consecutive non-OK runs per job (default: 3)')
-    parser.add_argument('-i', '--ignore-warnings', action='store_true', help='Suppress warnings only when every run is a warning')
-    parser.add_argument('--max-age', type=float, default=3, help='Maximum days since any account job last succeeded (default: 3)')
+    parser.add_argument('-n', '--count', type=int, default=3, help='Latest N runs across all account jobs (default: 3)')
+    parser.add_argument('-i', '--ignore-warnings', action='store_true', help='Report WARNING as OK, preserving CRITICAL and UNKNOWN')
+    parser.add_argument('--max-age', type=float, default=3, help='Maximum days since any account job succeeded or partially completed (default: 3)')
     # Argument errors must return UNKNOWN rather than argparse's CRITICAL code.
     try:
         args = parser.parse_args(argv)
@@ -163,10 +164,8 @@ def main(argv=None):
         level, message = check(args)
     except (OSError, ValueError, UnicodeError) as error:
         level, message = 3, str(error)
-    if args.ignore_warnings:
-        message += '; warnings ignored'
-    # Keep one output line and prevent embedded text becoming perfdata.
-    message = ' '.join(message.replace('|', '/').split())
+    # Preserve job boundaries without sending log text as performance data.
+    message = '\n'.join(' '.join(line.split()) for line in message.replace('|', '/').split('\n'))
     print('{} - {}'.format(('OK', 'WARNING', 'CRITICAL', 'UNKNOWN')[level], message))
     return level
 
