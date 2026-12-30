@@ -1,7 +1,7 @@
 #!/bin/sh
 # Web traffic snapshot for the incident assistant: read only, always OK, a few KB however big the traffic.
 # The last full minute of the access logs is counted here; only totals and the top 5 leave the host.
-# Reads at most CAP bytes of logs in all, so a flood does not load the host further.
+# Reads at most CAP bytes of logs in all for it, so a flood does not load the host further.
 CAP=20000000
 TOP=5
 LOGS="/var/log/apache2/domlogs /usr/local/apache/domlogs /var/log/virtualmin /var/log/nginx /var/log/httpd /var/log/apache2"
@@ -98,6 +98,57 @@ ps -eo user:32=,etimes=,comm= 2>/dev/null | awk '$3 == "lsphp" || $3 ~ /^php[0-9
 # "server reached pm.max_children setting (20)": the pool and its limit, the last few times
 tail -qn 300 /opt/cpanel/ea-php*/root/usr/var/log/php-fpm/error.log /var/log/php*-fpm.log /var/log/php-fpm/error.log \
   /var/opt/remi/php*/log/php-fpm/error.log 2>/dev/null | grep 'max_children' | tail -3 | cut -c1-160
+
+# The last 24 hours of the logs in which most was written: when the traffic changed, so that a flood which is over
+# still shows. A log may be gigabytes, so it is not read: its lines are in order of time, so the place of every 10
+# minutes is searched for (a few KB a step), and 32 KB of each 10 minutes give the length of a line and the addresses.
+echo "== access logs, the last 24 hours, estimated from samples in steps of 10 minutes: requests an hour, how many of 100 are from different addresses"
+command -v perl >/dev/null || echo "no perl"
+command -v perl >/dev/null && logs -mmin -1440 -size +0 -printf '%s %p\n' | sort -rn | head -60 | cut -d' ' -f2- |
+  timeout 20 nice -n 19 perl -MTime::Local -MPOSIX=strftime -e '
+  my ($step, $many, $sites) = (600, 12, 2); my $now = time; my $from = $now - 86400;
+  my %mon; @mon{qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)} = 0 .. 11;
+  sub when { $_[0] =~ m{\[(\d+)/(\w{3})/(\d{4}):(\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d)\]} && exists $mon{$2} or return;
+    return timegm($6, $5, $4, $1, $mon{$2}, $3) - ($7 . "1") * ($8 * 3600 + $9 * 60) }
+  # the time of the first whole line after a place in the file
+  sub at { my ($f, $pos) = @_; seek $f, $pos, 0; <$f> if $pos; for (1 .. 5) { my $l = <$f>; defined $l or return; my $t = when($l); return $t if $t } return }
+  sub place { my ($f, $t, $lo, $hi) = @_;
+    while ($hi - $lo > 4096) { my $mid = int(($lo + $hi) / 2); my $x = at($f, $mid); if (defined $x && $x < $t) { $lo = $mid } else { $hi = $mid } }
+    return $hi }
+  my %site;
+  while (my $p = <STDIN>) { chomp $p; open my $f, "<", $p or next; my $size = -s $f; my $first = at($f, 0) or next;
+    my $start = $first >= $from ? 0 : place($f, $from, 0, $size);
+    (my $s = $p) =~ s{.*/}{}; $s =~ s/[.-](\d+|bkup|bak|old|orig)$//;   # a log put aside is of the same site
+    $s =~ s/(-ssl_log|[._-]?access[._]log)$//; $s = "main" if $s eq "";
+    push @{$site{$s}{logs}}, [$f, $start, $size, $first]; $site{$s}{day} += $size - $start; $site{$s}{size} += $size;
+    $site{$s}{since} = $first if !$site{$s}{since} || $first < $site{$s}{since} }
+  my @top = sort { $site{$b}{day} <=> $site{$a}{day} } keys %site; splice @top, $sites if @top > $sites;
+  @top = grep { $site{$_}{day} * 10 >= $site{$top[0]}{day} } @top;
+  for my $s (@top) { my (@n, @seen, @ips, @bots); my $total = 0; my $slots = 86400 / $step;
+    my $begin = $site{$s}{since} > $from ? int(($site{$s}{since} - $from) / $step) : 0;  # no log before it, not no traffic
+    for my $log (@{$site{$s}{logs}}) { my ($f, $lo, $size) = @$log;
+      for my $i (0 .. $slots - 1) { last if $lo >= $size;
+        my $hi = $i == $slots - 1 ? $size : place($f, $from + ($i + 1) * $step, $lo, $size); $hi > $lo or next;
+        my $take = $hi - $lo > 32768 ? 32768 : $hi - $lo; my $pos = $lo + int(($hi - $lo - $take) / 2);
+        seek $f, $pos, 0; my $l; $l = <$f> if $pos; my ($lines, $bytes, %ip) = (0, 0);
+        while (tell($f) < $pos + $take && defined($l = <$f>)) { $lines++; $bytes += length $l;
+          my ($ip) = $l =~ /(?:^|\s)((?:\d+\.){3}\d+|[0-9a-f]+:[0-9a-f:]+)\s/; $ip{$ip // ""}++;
+          $bots[$i]++ if $l =~ /bot|crawl|spider/i }
+        if ($lines) { my $k = ($hi - $lo) * $lines / $bytes; $n[$i] += $k; $total += $k; $seen[$i] += $lines; $ips[$i] += keys %ip }
+        $lo = $hi } }
+    # neighbours with about the same traffic are one line (the 100: a small site is not cut into pieces);
+    # fewer lines by a wider "about"
+    my @r; for (my $far = 2; ; $far *= 1.4) { @r = ();
+      for my $i ($begin .. $slots - 1) { my $x = $n[$i] // 0; my $last = $r[-1];
+        my $mean = $last ? $last->{n} / ($last->{to} - $last->{from}) : 0; my ($a, $b) = ($x + 100, $mean + 100);
+        if ($last && $a < $b * $far && $b < $a * $far) { $last->{to} = $i + 1 } else { push @r, $last = {from => $i, to => $i + 1} }
+        $last->{n} += $x; $last->{seen} += $seen[$i] // 0; $last->{ips} += $ips[$i] // 0; $last->{bots} += $bots[$i] // 0 }
+      last if @r <= $many }
+    printf "%s: about %d requests; %d MB of logs since %s\n", $s, $total, $site{$s}{size} / 1048576, strftime("%m-%d %H:%M", localtime $site{$s}{since});
+    for (@r) { my $h = ($_->{to} - $_->{from}) * $step / 3600;
+      printf "  %s – %s: %d an hour", (map { strftime("%m-%d %H:%M", localtime($from + $_ * $step)) } $_->{from}, $_->{to}), $_->{n} / $h;
+      printf ", %d of 100 from different addresses, %d of 100 say they are bots", 100 * $_->{ips} / $_->{seen}, 100 * $_->{bots} / $_->{seen} if $_->{seen};
+      print "\n" } }'
 
 minute=$(date -d '-1 min' '+%d/%b/%Y:%H:%M')
 files=$(logs -mmin -2 | sort -u)
