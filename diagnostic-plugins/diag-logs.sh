@@ -42,6 +42,14 @@ group() {
     awk -F '\t' '{ print "x" $1 "  " ($2 == $3 ? $2 : $2 " – " $3) "  " $4 }' | mask)
   [ -n "$out" ] && echo "$out" || echo "none"
 }
+# "2026-12-30T14:17:13+0200 rest" → the same in UTC
+utc() {
+  u=$(mktemp) || return
+  cat > "$u"
+  if grep -q '^\[' "$u"; then cat "$u"  # dmesg -T
+  else cut -d' ' -f1 "$u" | date -f - +%Y-%m-%dT%H:%M:%S%z | paste -d ' ' - "$u" | sed -E 's/^([^ ]+) [^ ]+ /\1 /'; fi
+  rm -f "$u"
+}
 if command -v journalctl >/dev/null; then
   J="timeout 20 journalctl --since -48h -o short-iso --no-pager -q"
   echo "== errors by unit (count, first – last), without the kernel"
@@ -57,15 +65,45 @@ if command -v journalctl >/dev/null; then
   echo "== units that failed or restarted"
   $J _PID=1 2>/dev/null | grep -E 'Failed with result|Scheduled restart job|Main process exited' |
     grep -vE '\.scope|session-|user@' | group 10
-  kernel=$($J -k 2>/dev/null)
 fi
-# the kernel: oom kills, disk and filesystem errors, crashes, tasks stuck on I/O (dmesg only since boot)
+# the kernel's lines of the last $1 hours that match $2, as "2026-12-30T14:17:13+0200 host kernel: ...". `journalctl -k` and
+# dmesg begin at the last start of the host: after a restart they miss what came before it (3514: MySQL killed 75
+# minutes before). So only on a host that started within these hours: the journal kept on disk, else syslog's files
+# (the last 200 MB: backup03 took 25 s to read 1 GB).
+kernel_from() {
+  if [ "$(cut -d. -f1 /proc/uptime)" -ge $(($1 * 3600)) ]; then echo running
+  elif [ -d /var/log/journal ] && command -v journalctl >/dev/null; then echo journal
+  elif [ -r /var/log/messages ]; then echo /var/log/messages
+  elif [ -r /var/log/kern.log ]; then echo /var/log/kern.log
+  else echo boot; fi
+}
+kernel_log() {
+  case $(kernel_from "$1") in
+  journal) timeout 20 journalctl _TRANSPORT=kernel --since "-$1h" -o short-iso --no-pager -q 2>/dev/null | grep -E "$2" ;;
+  running | boot) { timeout 20 journalctl -k --since "-$1h" -o short-iso --no-pager -q 2>/dev/null || dmesg -T 2>/dev/null; } | grep -E "$2" ;;
+  *) # "Dec 30 14:17:13 host kernel: ..." or already ISO; the files are written in the host's own zone
+    f=$(kernel_from "$1"); k=$(mktemp) || return
+    find "$f"* -mmin "-$(($1 * 60))" -printf '%T@ %p\n' 2>/dev/null | sort -n | cut -d' ' -f2 | while read -r l; do
+      case $l in *.gz) timeout 10 nice zcat "$l" ;; *) timeout 10 nice tail -c 200000000 "$l" ;; esac; done 2>/dev/null | grep -aE "$2" | grep -a ' kernel: ' |
+      sed -E 's/ kernel: \[ *[0-9.]+\] / kernel: /' | tail -20000 > "$k"
+    y=$(date +%Y); [ "$(date +%m)" = 01 ] && y=$((y - 1)) # Dec read in January
+    awk -v y="$y" -v now="$(date +%Y)" '{ print /^[A-Z]/ ? $1 " " $2 " " ($1 == "Dec" ? y : now) " " $3 : $1 }' "$k" |
+      (unset TZ; date -f - +%Y-%m-%dT%H:%M:%S%z 2>/dev/null) > "$k.t"
+    sed -E 's/^([A-Z][a-z]{2} +[0-9]+ [0-9:]+|[^ ]+) //' "$k" | paste -d ' ' "$k.t" - |
+      awk -v since="$( (unset TZ; date -d "-$1 hours" +%Y-%m-%dT%H:%M:%S) )" 'substr($1, 1, 19) >= since' | sort
+    rm -f "$k" "$k.t" ;;
+  esac
+}
+# said in the title after a restart: whether "none" holds before it too
+kernel_since() {
+  case $(kernel_from "$1") in
+    running) ;;
+    boot) echo " (ONLY since the last start of the host, $(unset TZ; uptime -s): what came before it is not known)" ;;
+    *) echo " (before the restart too)" ;;
+  esac
+}
+# the kernel: oom kills, disk and filesystem errors, crashes, tasks stuck on I/O
 KERNEL='Killed process|Out of memory|I/O error|EXT4-fs error|XFS.*(error|[Cc]orrupt)|Remounting filesystem read-only|segfault|blocked for more than|nvme.*timeout|ata[0-9.]+:.*(failed|exception)'
-if [ -n "$kernel" ]; then
-  echo "== kernel: oom kills, disk and filesystem errors, crashes, hung tasks"
-  echo "$kernel" | grep -E "$KERNEL" | group 10
-else
-  echo "== kernel: oom kills, disk and filesystem errors, crashes, hung tasks (dmesg: since boot)"
-  dmesg -T 2>/dev/null | grep -E "$KERNEL" | group 10
-fi
+echo "== kernel: oom kills, disk and filesystem errors, crashes, hung tasks$(kernel_since 48)"
+kernel_log 48 "$KERNEL" | utc | group 10
 exit 0

@@ -2,7 +2,7 @@
 # What happened on a cPanel server in the last 24 hours, for the incident assistant: read only, always OK, a few KB.
 # Counts by kind with the first and last time, from cPanel's own logs: chkservd (failed checks and restarts of
 # services), the web server's error log (Apache or LiteSpeed, which on cPanel writes to Apache's error_log), its
-# restarts and core dumps, php-fpm pools at max_children, CloudLinux LVE faults and OOM kills by account,
+# restarts and core dumps, php-fpm pools at max_children, fatal errors of the sites, JetBackup, CloudLinux LVE faults and OOM kills by account,
 # Imunify360/ImunifyAV, exim and MySQL/MariaDB (locks, slow queries, MyISAM tables), who had the memory before a stop. Each part is skipped when the server does not have it.
 # The logs are big (1 GB a day): fixed patterns through grep, the rest of the work on the last few MB only, at idle
 # priority and with a timeout. cPanel users and site names leave the host, never addresses, IPs or paths in /home.
@@ -27,7 +27,7 @@ kinds() {
 MONTHS='BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", m, " "); for (i = 1; i <= 12; i++) mon[m[i]] = sprintf("%02d", i) }'
 U=$(mktemp) || exit 3  # "uid name" of the users, for LVE ids and core dumps
 M=$(mktemp) || exit 3  # the errors in MySQL's log
-trap 'rm -f "$U" "$M"' EXIT
+trap 'rm -f "$U" "$M" "$M.z"' EXIT
 awk -F: '{ print $3, $1 }' /etc/passwd > "$U"
 
 main() {
@@ -156,6 +156,35 @@ if [ -n "$S" ]; then
     /^\[0x/ && first { first = 0; f = $3; sub(/.*\//, "", f); if (t >= since) print t "\tslow php of " p ": " s " in " $2 " " f }' | kinds |
     grep . || echo none
 else echo "not recorded (request_slowlog_timeout is not set for any pool)"; fi
+
+# the web server says only "Primary script unknown" or 500: why php stopped is in the site's own log
+echo "== php fatal errors of the sites"
+{ sed -nE 's/^[[:space:]]*php_admin_value\[error_log\][[:space:]]*=[[:space:]]*//p' /opt/cpanel/ea-php*/root/etc/php-fpm.d/*.conf
+  awk -F'==' '$5 ~ /^\/home/ { print $5 "/error_log" }' /etc/userdatadomains; } 2>/dev/null | sort -u | tr '\n' '\0' |
+  xargs -0 -r sh -c 'find "$@" -maxdepth 0 -type f -mmin -1440 -printf "%T@ %p\n"' sh | sort -rn | head -8 | cut -d' ' -f2- |
+  while read -r f; do
+    # [30-Dec-2026 07:16:16 UTC] PHP Fatal error:  Uncaught Error: ... in /home/x/public_html/wp-content/themes/y/z.php:115
+    site=$(echo "$f" | sed -E 's#.*/([^/]+)\.php\.error\.log$#\1#; s#.*/([^/]+)/error_log$#\1#')
+    slow tail -c 20000000 "$f" | grep -aE '^\[[0-9]{2}-[A-Z][a-z]{2}-[0-9]{4} [0-9:]{8} [A-Za-z_/+-]+\] PHP (Fatal|Parse) error' | tail -5000 |
+      sed -E "s#^\[([^ ]+) ([^ ]+) ([^]]+)\] PHP (Fatal|Parse) error: *#\1 \2\t\3\t$site: \4: #
+        s#/home[^ ]*/wp-content/(plugin|theme)s/([^/ ]+)/([^ ]*/)?([^/ ]+)#\1 \2 \4#g; s#/home[^ ]*/([^/ ]+)#\1#g
+        s/'[^']*'@'[^']*'/Q/g; s/(memory size of|allocate) [0-9]+/\1 N/g" | cut -c1-240
+  done > "$M"
+if [ -s "$M" ]; then
+  # each line's zone is its own (php.ini): in the host's, a zone at a time
+  cut -f2 "$M" | sort -u | while read -r zone; do
+    awk -F'\t' -v z="$zone" '$2 == z { print $1 "\t" $3 }' "$M" > "$M.z"
+    cut -f1 "$M.z" | sed "s#.*#TZ=\"$zone\" &#" | date -f - '+%F %R' | paste - "$M.z" | cut -f1,3; done |
+    awk -v since="$SINCE" 'substr($0, 1, 16) >= since' | sort | kinds | grep . || echo none
+else echo none; fi
+
+if [ -d /usr/local/jetapps/var/log/jetbackup5/queue ]; then
+  echo "== jetbackup: errors in the logs of its jobs"
+  # [30/Dec/2026 22:00:02 +0000] [PID 1] [ERROR] Destination "x" disk space usage reached to the limit of 95%
+  slow find /usr/local/jetapps/var/log/jetbackup5/queue -maxdepth 1 -name '*.log' -mmin -1440 -exec grep -ahE '^\[[^]]+\] \[PID [0-9]+\] \[ERROR\]' {} + | tr -d '\r' |
+    sed -E 's/Retry [0-9]+\/[0-9]+ - //; s/ \(#[0-9a-f]+\)//; s#^\[([0-9]+)/([A-Z][a-z]+)/([0-9]+) ([0-9:]+) ([+-][0-9]+)\] \[PID [0-9]+\] \[ERROR\] *#\1 \2 \3 \4 \5\t#' | tail -5000 | cut -c1-220 > "$M"
+  [ -s "$M" ] && cut -f1 "$M" | date -f - '+%F %R' | paste - "$M" | cut -f1,3 | awk -v since="$SINCE" 'substr($0, 1, 16) >= since' | sort | kinds | grep . || echo none
+fi
 
 if [ -f /etc/cloudlinux-release ]; then
   echo "== cloudlinux: accounts that hit their LVE limits (faults)"
