@@ -26,7 +26,8 @@ kinds() {
 # month names to numbers, for the logs that write "Dec 16" or "16-Dec-2026"
 MONTHS='BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", m, " "); for (i = 1; i <= 12; i++) mon[m[i]] = sprintf("%02d", i) }'
 U=$(mktemp) || exit 3  # "uid name" of the users, for LVE ids and core dumps
-trap 'rm -f "$U"' EXIT
+M=$(mktemp) || exit 3  # the errors in MySQL's log
+trap 'rm -f "$U" "$M"' EXIT
 awk -F: '{ print $3, $1 }' /etc/passwd > "$U"
 
 main() {
@@ -170,12 +171,23 @@ if command -v mysqladmin >/dev/null 2>&1; then
         up / 3600, start, now, used, max, ab }'
   e=$(ls -t /var/lib/mysql/*.err /var/log/mysqld.log /var/log/mariadb/mariadb.log 2>/dev/null | head -1)
   if [ -n "$e" ]; then
-    echo "error log $(du -h "$e" | cut -f1), errors and warnings by kind:"
+    echo "error log $(du -h "$e" | cut -f1), errors and warnings by kind$(tail -1 "$e" | grep -qE '^[0-9-]+T[0-9:.]+Z' && echo ' (times in UTC)'):"
     # 2026-12-16  0:48:26 1436872 [ERROR] mariadbd: The table '(temporary)' is full
+    # MySQL 8: 2026-12-16T00:48:26.123456Z 11 [ERROR] [MY-013132] [Server] ...
+    # a table keeps its name ('./db/table': which one is crashed), anything else in quotes (users, hosts) does not
     tail -c 20000000 "$e" | awk -v since="$SINCE" '$3 ~ /^\[(ERROR|Warning)\]$/ || $4 ~ /^\[(ERROR|Warning)\]$/ {
-        split($2, h, ":"); t = sprintf("%s %02d:%s", $1, h[1], h[2]); if (t < since) next
+        split($2, h, ":"); t = $1 ~ /T/ ? substr($1, 1, 10) " " substr($1, 12, 5) : sprintf("%s %02d:%s", $1, h[1], h[2])
+        if (t < since) next
         sub(/^[^[]*/, ""); print t "\t" $0 }' |
-      sed -E "s/'[^']*'/Q/g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g; s/connection N to db: Q user: Q host: Q/connection/" | cut -c1-120 | kinds
+      sed -E "s#'\./([^/']+)/([^']+)'#\1.\2#g; s/'[^']*'/Q/g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/IP/g; s/[0-9]{3,}/N/g; s/^N-/0000-/; s/connection N to db: Q user: Q host: Q/connection/" > "$M"
+    # the crashed tables on one line: a crashed database has dozens
+    awk -F'\t' '/marked as crashed/ { all++; if (!f) f = $1; l = $1; if (/repair failed/) failed++
+        x = $2; sub(/.*[Tt]able /, "", x); sub(/ .*/, "", x); if (!n[x]++) name[++k] = x }
+      END { if (!k) exit
+        printf "%d× [ERROR] tables marked as crashed (%s – %s), %d tables%s: ", all, substr(f, 6), substr(l, 6), k, (failed ? ", automatic repair failed " failed " times" : "")
+        for (i = 1; i <= k && i <= 20; i++) printf "%s%s ×%d", (i > 1 ? ", " : ""), name[i], n[name[i]]
+        print (k > 20 ? ", …" : "") }' "$M"
+    grep -v 'marked as crashed' "$M" | cut -c1-160 | kinds
   fi
 fi
 
